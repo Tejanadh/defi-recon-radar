@@ -2,11 +2,11 @@ name: DeFi Recon Radar
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: defi-recon-radar
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   recon:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 9
 
     steps:
       - name: Checkout repository
@@ -30,6 +30,25 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore recon state cache
+        uses: actions/cache@v4
+        with:
+          path: data/seen_state.json
+          key: recon-state-${{ github.run_id }}
+          restore-keys: |
+            recon-state-
+
+      - name: Preflight dependency check
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          RPC_URLS_1: ${{ secrets.RPC_URLS_1 }}
+          RPC_URLS_10: ${{ secrets.RPC_URLS_10 }}
+          RPC_URLS_8453: ${{ secrets.RPC_URLS_8453 }}
+          RPC_URLS_42161: ${{ secrets.RPC_URLS_42161 }}
+        run: python -m scripts.preflight --chains all
+
       - name: Run DeFi Recon Radar
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -37,11 +56,10 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          RPC_URLS_1: ${{ secrets.RPC_URLS_1 }}
+          RPC_URLS_10: ${{ secrets.RPC_URLS_10 }}
+          RPC_URLS_8453: ${{ secrets.RPC_URLS_8453 }}
+          RPC_URLS_42161: ${{ secrets.RPC_URLS_42161 }}
         run: python -m src.main
-
-      - name: Persist updated recon state
-        run: |
-          git config user.name "defi-recon-radar[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/seen_state.json
-          git diff --staged --quiet || (git commit -m "chore: update recon state" && git push)

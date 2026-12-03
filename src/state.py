@@ -1,4 +1,4 @@
-"""Persistent JSON state management for zero-duplicate alerting."""
+"""Persistent JSON state management with deterministic serialization and bounded maps."""
 
 from __future__ import annotations
 
@@ -9,22 +9,31 @@ from typing import Any
 from src.config import STATE_FILE
 
 DEFAULT_STATE: dict[str, Any] = {
-    "last_scanned_blocks": {},
-    "proxy_implementations": {},
+    "cursors": {},
+    "scanned_ranges": {},
+    "watched_proxies": {},
+    "seen_upgrades_map": {},
+    "pending_sources": {},
+    "expired_unverified": [],
+    "metamorphic_watchlist": {},
+    "timelock_ops": {},
     "seen_hacks": [],
     "seen_slugs": [],
-    "seen_upgrades": [],
     "seen_verified_contracts": [],
     "seen_source_hashes": [],
-    "tvl_snapshots": {},
+    "sourcify_match_cursors": {},
     "tvl_surge_last_alert": {},
+    "outbox": [],
+    "degraded_alert_ts": {},
+    "last_success_ts": 0,
+    "last_digest_ts": 0,
 }
 
 
 def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
     """Load persisted recon state or initialize a clean default structure."""
     if not path.exists():
-        return {k: (dict(v) if isinstance(v, dict) else list(v)) for k, v in DEFAULT_STATE.items()}
+        return {k: (dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)) for k, v in DEFAULT_STATE.items()}
 
     try:
         with path.open("r", encoding="utf-8") as fh:
@@ -37,29 +46,44 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         val = raw.get(key)
         if isinstance(default_val, dict):
             state[key] = dict(val) if isinstance(val, dict) else {}
-        else:
+        elif isinstance(default_val, list):
             state[key] = list(val) if isinstance(val, list) else []
+        else:
+            state[key] = int(val) if isinstance(val, (int, float)) else default_val
     return state
 
 
+def _cap_dict(d: dict[str, Any], limit: int) -> dict[str, Any]:
+    if len(d) <= limit:
+        return d
+    keys = list(d.keys())[-limit:]
+    return {k: d[k] for k in keys}
+
+
 def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
-    """Persist recon state with deterministic formatting for clean git commits."""
+    """Persist recon state with deterministic formatting for clean git diffs."""
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Bound unbounded event logs while keeping protocol slugs & hacks intact
-    if len(state.get("seen_upgrades", [])) > 5000:
-        state["seen_upgrades"] = state["seen_upgrades"][-5000:]
-    if len(state.get("seen_hacks", [])) > 1000:
-        state["seen_hacks"] = state["seen_hacks"][-1000:]
-    if len(state.get("seen_verified_contracts", [])) > 5000:
-        state["seen_verified_contracts"] = state["seen_verified_contracts"][-5000:]
-    if len(state.get("seen_source_hashes", [])) > 5000:
-        state["seen_source_hashes"] = state["seen_source_hashes"][-5000:]
+    # Bound collections deterministically
+    for list_key, limit in (
+        ("seen_hacks", 1000),
+        ("seen_verified_contracts", 5000),
+        ("seen_source_hashes", 5000),
+        ("expired_unverified", 500),
+    ):
+        lst = state.get(list_key)
+        if isinstance(lst, list) and len(lst) > limit:
+            state[list_key] = lst[-limit:]
 
-    proxy_impls = state.get("proxy_implementations")
-    if isinstance(proxy_impls, dict) and len(proxy_impls) > 10000:
-        trimmed_keys = list(proxy_impls.keys())[-10000:]
-        state["proxy_implementations"] = {k: proxy_impls[k] for k in trimmed_keys}
+    for dict_key, limit in (
+        ("seen_upgrades_map", 10000),
+        ("watched_proxies", 2000),
+        ("timelock_ops", 2000),
+        ("metamorphic_watchlist", 1000),
+    ):
+        d = state.get(dict_key)
+        if isinstance(d, dict):
+            state[dict_key] = _cap_dict(d, limit)
 
     with path.open("w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2, sort_keys=True)

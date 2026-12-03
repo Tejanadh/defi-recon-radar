@@ -1,8 +1,20 @@
 {
-  "last_scanned_blocks": {},
-  "proxy_implementations": {},
+  "cursors": {},
+  "degraded_alert_ts": {},
+  "expired_unverified": [],
+  "last_digest_ts": 0,
+  "last_success_ts": 0,
+  "metamorphic_watchlist": {},
+  "outbox": [],
+  "pending_sources": {},
+  "scanned_ranges": {},
   "seen_hacks": [],
   "seen_slugs": [],
-  "seen_upgrades": [],
-  "tvl_snapshots": {}
+  "seen_source_hashes": [],
+  "seen_upgrades_map": {},
+  "seen_verified_contracts": [],
+  "sourcify_match_cursors": {},
+  "timelock_ops": {},
+  "tvl_surge_last_alert": {},
+  "watched_proxies": {}
 }
