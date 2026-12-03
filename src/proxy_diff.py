@@ -1,416 +1,533 @@
-"""EIP-1967 Proxy Upgrade watcher and multi-source Solidity diff engine."""
+"""Thin orchestrator for EIP-1967 / Beacon / Timelock scanning, source retries, and diffing."""
 
 from __future__ import annotations
 
-import difflib
-import json
+import time
 from typing import Any
 
-import requests
-
+from src.classify import (
+    ClassifiedEvent,
+    classify_upgrade_log,
+    code_keccak,
+    collapse_deploy_floods,
+    extract_address_from_word,
+)
 from src.config import (
     EIP1967_IMPL_SLOT,
-    ETHERSCAN_API_KEY,
-    ETHERSCAN_V2_URL,
     EVM_CHAINS,
-    HTTP_HEADERS,
-    HTTP_TIMEOUT,
-    MAX_UPGRADES_PER_CHAIN_PER_RUN,
-    SOURCIFY_FILES_URL,
-    UPGRADED_TOPIC0,
-    ZERO_ADDRESS,
+    FIRST_RUN_LOOKBACK_HOURS,
+    MAX_CATCHUP_HOURS,
+    MIN_SIGNAL_SCORE,
+    MIN_TARGET_USD,
+    RUN_TIME_BUDGET_SEC,
+    UNPRICED_POLICY,
     ChainConfig,
 )
-from src.filters import count_custom_loc, pack_custom_sources_first, score_solidity_risk
+from src.diffing import compute_normalized_diff, diff_bytecode, score_upgrade
+from src.filters import pack_custom_sources_first
+from src.health import record_scanned_range
+from src.outbox import enqueue_alert
+from src.rpc import RpcError, RpcPool, ScanResult, fetch_upgrade_logs
+from src.sources import (
+    fetch_blockscout_sources,
+    fetch_etherscan_v2_sources,
+    fetch_sourcify_sources,
+    fetch_verified_sources,
+    fetch_verified_sources_detailed,
+)
+from src.timelock import scan_timelock_range
+from src.value import ValueResult, estimate_usd_value
 
-
-def _rpc_call(rpc_url: str, method: str, params: list[Any]) -> Any:
-    payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    resp = requests.post(rpc_url, json=payload, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    data = resp.json()
-    if "error" in data and data["error"]:
-        raise RuntimeError(f"RPC error ({method}): {data['error']}")
-    return data.get("result")
-
-
-def _extract_address_from_word(word_hex: str | None) -> str:
-    if not word_hex or not isinstance(word_hex, str) or not word_hex.startswith("0x"):
-        return ""
-    clean = word_hex[2:].lower().zfill(64)
-    addr = "0x" + clean[-40:]
-    if addr == ZERO_ADDRESS:
-        return ""
-    return addr
-
-
-def fetch_sourcify_sources(chain_id: int, address: str) -> dict[str, str]:
-    """
-    Fetch verified Solidity files from Sourcify for (chain_id, address).
-    Returns mapping of file_path -> source_code for .sol files only.
-    """
-    url = SOURCIFY_FILES_URL.format(chain_id=chain_id, address=address)
-    try:
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-        if resp.status_code == 404:
-            return {}
-        resp.raise_for_status()
-        payload = resp.json()
-    except (requests.RequestException, ValueError):
-        return {}
-
-    if isinstance(payload, dict):
-        files_list = payload.get("files", [])
-    elif isinstance(payload, list):
-        files_list = payload
-    else:
-        return {}
-
-    sol_files: dict[str, str] = {}
-    for entry in files_list:
-        if not isinstance(entry, dict):
-            continue
-        name = str(entry.get("name") or "")
-        path = str(entry.get("path") or name)
-        content = entry.get("content")
-        if not isinstance(content, str):
-            continue
-        if name.endswith(".sol") or path.endswith(".sol"):
-            norm_path = path.lstrip("/")
-            sol_files[norm_path] = content
-    return sol_files
-
-
-def fetch_etherscan_v2_sources(chain_id: int, address: str) -> dict[str, str]:
-    """Fetch verified Solidity files via unified Etherscan V2 API when ETHERSCAN_API_KEY is set."""
-    if not ETHERSCAN_API_KEY:
-        return {}
-
-    params = {
-        "chainid": chain_id,
-        "module": "contract",
-        "action": "getsourcecode",
-        "address": address,
-        "apikey": ETHERSCAN_API_KEY,
-    }
-    try:
-        resp = requests.get(ETHERSCAN_V2_URL, params=params, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-        resp.raise_for_status()
-        payload = resp.json()
-    except (requests.RequestException, ValueError):
-        return {}
-
-    result = payload.get("result")
-    if not isinstance(result, list) or not result:
-        return {}
-
-    entry = result[0]
-    if not isinstance(entry, dict):
-        return {}
-
-    raw_source = str(entry.get("SourceCode") or "").strip()
-    if not raw_source:
-        return {}
-
-    contract_name = str(entry.get("ContractName") or "Contract").strip() or "Contract"
-
-    # Etherscan Standard-JSON format often wraps JSON in double braces {{ ... }}
-    if raw_source.startswith("{{") and raw_source.endswith("}}"):
-        raw_source = raw_source[1:-1]
-
-    if raw_source.startswith("{"):
-        try:
-            parsed = json.loads(raw_source)
-            sources = parsed.get("sources") if isinstance(parsed, dict) else None
-            if isinstance(sources, dict):
-                sol_files: dict[str, str] = {}
-                for path, meta in sources.items():
-                    if isinstance(meta, dict) and isinstance(meta.get("content"), str):
-                        if path.endswith(".sol"):
-                            sol_files[path.lstrip("/")] = meta["content"]
-                if sol_files:
-                    return sol_files
-        except ValueError:
-            pass
-
-    return {f"{contract_name}.sol": raw_source}
-
-
-def fetch_blockscout_sources(chain_id: int, address: str) -> dict[str, str]:
-    """Fetch verified Solidity files from Blockscout v2 API (free, no key)."""
-    chain = EVM_CHAINS.get(chain_id)
-    if not chain or not chain.blockscout_api_base:
-        return {}
-
-    url = f"{chain.blockscout_api_base}/smart-contracts/{address}"
-    try:
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-        if resp.status_code == 404:
-            return {}
-        resp.raise_for_status()
-        data = resp.json()
-    except (requests.RequestException, ValueError):
-        return {}
-
-    if not isinstance(data, dict) or not data.get("is_verified"):
-        return {}
-
-    sol_files: dict[str, str] = {}
-    main_path = str(data.get("file_path") or f"{data.get('name') or 'Contract'}.sol").lstrip("/")
-    main_src = data.get("source_code")
-    if isinstance(main_src, str) and main_src.strip():
-        sol_files[main_path] = main_src
-
-    additional = data.get("additional_sources") or []
-    if isinstance(additional, list):
-        for item in additional:
-            if not isinstance(item, dict):
-                continue
-            fpath = str(item.get("file_path") or "").lstrip("/")
-            fsrc = item.get("source_code")
-            if fpath.endswith(".sol") and isinstance(fsrc, str) and fsrc.strip():
-                sol_files[fpath] = fsrc
-
-    return sol_files
-
-
-def fetch_verified_sources(chain_id: int, address: str) -> dict[str, str]:
-    """Fetch verified Solidity sources trying Sourcify -> Etherscan V2 -> Blockscout v2."""
-    files = fetch_sourcify_sources(chain_id, address)
-    if files:
-        return files
-    files = fetch_etherscan_v2_sources(chain_id, address)
-    if files:
-        return files
-    return fetch_blockscout_sources(chain_id, address)
+PENDING_BACKOFF_SECS = (300, 900, 3600, 10800, 21600)
+PENDING_MAX_AGE_SEC = 72 * 3600
 
 
 def combine_solidity_sources(sol_files: dict[str, str], max_chars: int = 24000) -> str:
-    """Concatenate Solidity files with custom protocol files prioritized before libraries."""
     return pack_custom_sources_first(sol_files, max_chars=max_chars)
 
 
-def compute_solidity_diff(
+def _passes_value_and_score(val: ValueResult, score: int) -> bool:
+    if val.unpriced:
+        return UNPRICED_POLICY == "alert" and score >= MIN_SIGNAL_SCORE
+    return val.usd_value >= MIN_TARGET_USD and score >= MIN_SIGNAL_SCORE
+
+
+def _build_upgrade_alert(
+    ev: ClassifiedEvent,
+    chain: ChainConfig,
+    pool: RpcPool,
+    val: ValueResult,
     old_files: dict[str, str],
     new_files: dict[str, str],
-    old_label: str,
-    new_label: str,
-) -> tuple[str, int, int]:
-    """
-    Compute unified diff across old vs. new Solidity files.
-    Uses exact path matching first, with basename fallback if directory layout shifted.
-    Returns (diff_text, added_lines, removed_lines).
-    """
-    old_by_base: dict[str, str] = {}
-    for path in old_files:
-        base = path.rsplit("/", 1)[-1]
-        old_by_base.setdefault(base, path)
+    match_quality: str,
+    provider: str,
+    status_label: str,
+) -> dict[str, Any]:
+    diff_text = ""
+    added_lines = 0
+    removed_lines = 0
+    score = 0
+    signals: list[str] = []
+    matched_added: list[str] = []
+    removed_guards: list[str] = []
+    bytecode_delta: dict[str, Any] = {}
 
-    matched_old_paths: set[str] = set()
-    diff_chunks: list[str] = []
-    added = 0
-    removed = 0
-
-    for new_path in sorted(new_files.keys()):
-        old_path = new_path if new_path in old_files else None
-        if old_path is None:
-            base = new_path.rsplit("/", 1)[-1]
-            candidate = old_by_base.get(base)
-            if candidate and candidate not in matched_old_paths:
-                old_path = candidate
-
-        old_lines = old_files[old_path].splitlines(keepends=True) if old_path else []
-        new_lines = new_files[new_path].splitlines(keepends=True)
-        if old_path:
-            matched_old_paths.add(old_path)
-
-        if old_lines == new_lines:
-            continue
-
-        file_diff = list(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{old_path or new_path} ({old_label[:10]})",
-                tofile=f"b/{new_path} ({new_label[:10]})",
-                n=3,
-            )
-        )
-        if file_diff:
-            for line in file_diff:
-                if line.startswith("+") and not line.startswith("+++"):
-                    added += 1
-                elif line.startswith("-") and not line.startswith("---"):
-                    removed += 1
-            diff_chunks.append("".join(file_diff))
-
-    for old_path in sorted(old_files.keys()):
-        if old_path in matched_old_paths:
-            continue
-        old_lines = old_files[old_path].splitlines(keepends=True)
-        file_diff = list(
-            difflib.unified_diff(
-                old_lines,
-                [],
-                fromfile=f"a/{old_path} ({old_label[:10]})",
-                tofile=f"b/{old_path} (removed)",
-                n=2,
-            )
-        )
-        if file_diff:
-            removed += len(old_lines)
-            diff_chunks.append("".join(file_diff))
-
-    return "\n".join(diff_chunks), added, removed
-
-
-def _fetch_previous_impl_storage(rpc_url: str, proxy_addr: str, block_num: int) -> str:
-    if block_num <= 1:
-        return ""
-    try:
-        slot_val = _rpc_call(
-            rpc_url,
-            "eth_getStorageAt",
-            [proxy_addr, EIP1967_IMPL_SLOT, hex(block_num - 1)],
-        )
-        return _extract_address_from_word(slot_val)
-    except Exception:
-        return ""
-
-
-def _scan_chain_upgrades(chain: ChainConfig, state: dict[str, Any]) -> list[dict[str, Any]]:
-    latest_hex = _rpc_call(chain.rpc_url, "eth_blockNumber", [])
-    latest_block = int(latest_hex, 16)
-
-    last_blocks: dict[str, int] = state.setdefault("last_scanned_blocks", {})
-    prev_scanned = last_blocks.get(str(chain.chain_id))
-
-    if isinstance(prev_scanned, int) and prev_scanned >= 0:
-        from_block = prev_scanned + 1
-    else:
-        from_block = max(0, latest_block - chain.fallback_lookback_blocks)
-
-    if from_block > latest_block:
-        return []
-
-    if latest_block - from_block > chain.max_scan_blocks:
-        from_block = latest_block - chain.max_scan_blocks
-
-    raw_logs: list[dict[str, Any]] = []
-    cursor = from_block
-    while cursor <= latest_block:
-        chunk_end = min(cursor + chain.log_chunk_size - 1, latest_block)
-        logs = _rpc_call(
-            chain.rpc_url,
-            "eth_getLogs",
-            [
-                {
-                    "fromBlock": hex(cursor),
-                    "toBlock": hex(chunk_end),
-                    "topics": [UPGRADED_TOPIC0],
-                }
-            ],
-        )
-        if isinstance(logs, list):
-            raw_logs.extend(logs)
-        cursor = chunk_end + 1
-
-    seen_upgrades: set[str] = set(state.get("seen_upgrades", []))
-    proxy_impls: dict[str, str] = state.setdefault("proxy_implementations", {})
-
-    results: list[dict[str, Any]] = []
-    processed = 0
-    hit_cap = False
-    last_handled_block = latest_block
-
-    for log in raw_logs:
-        block_num = int(str(log.get("blockNumber") or "0x0"), 16)
-        if processed >= MAX_UPGRADES_PER_CHAIN_PER_RUN:
-            hit_cap = True
-            last_handled_block = max(from_block, block_num - 1)
-            break
-
-        tx_hash = str(log.get("transactionHash") or "").lower()
-        log_idx = str(log.get("logIndex") or "0x0").lower()
-        event_key = f"{chain.chain_id}:{tx_hash}:{log_idx}"
-        if not tx_hash or event_key in seen_upgrades:
-            continue
-
-        proxy_addr = str(log.get("address") or "").lower()
-        topics = log.get("topics") or []
-        new_impl = ""
-        if len(topics) >= 2:
-            new_impl = _extract_address_from_word(topics[1])
-        if not new_impl:
-            new_impl = _extract_address_from_word(log.get("data"))
-        if not proxy_addr or not new_impl:
-            continue
-
-        proxy_key = f"{chain.chain_id}:{proxy_addr}"
-        old_impl = proxy_impls.get(proxy_key, "")
-        if not old_impl:
-            old_impl = _fetch_previous_impl_storage(chain.rpc_url, proxy_addr, block_num)
-
-        proxy_impls[proxy_key] = new_impl
-        seen_upgrades.add(event_key)
-        state.setdefault("seen_upgrades", []).append(event_key)
-
-        if old_impl and old_impl == new_impl:
-            continue
-
-        processed += 1
-        new_files = fetch_verified_sources(chain.chain_id, new_impl)
-        if not new_files:
-            continue
-
-        old_files = fetch_verified_sources(chain.chain_id, old_impl) if old_impl else {}
-        diff_text = ""
-        added_lines = 0
-        removed_lines = 0
-
+    if new_files:
+        diff_rep = compute_normalized_diff(old_files, new_files, ev.old_impl or "old", ev.new_impl)
+        diff_text = diff_rep.diff_text
+        added_lines = diff_rep.added_lines_count
+        removed_lines = diff_rep.removed_lines_count
         if old_files:
-            diff_text, added_lines, removed_lines = compute_solidity_diff(
-                old_files, new_files, old_impl, new_impl
-            )
-            if not diff_text.strip():
-                continue
-
-        signal_score, risk_signals = score_solidity_risk(new_files)
-        results.append(
-            {
-                "chain_id": chain.chain_id,
-                "chain_name": chain.name,
-                "rpc_url": chain.rpc_url,
-                "proxy_address": proxy_addr,
-                "old_impl": old_impl or "Unknown",
-                "new_impl": new_impl,
-                "block_number": block_num,
-                "tx_hash": tx_hash,
-                "deth_url": chain.deth_url_template.format(address=new_impl),
-                "proxy_deth_url": chain.deth_url_template.format(address=proxy_addr),
-                "explorer_url": chain.explorer_url_template.format(address=proxy_addr),
-                "diff_text": diff_text,
-                "added_lines": added_lines,
-                "removed_lines": removed_lines,
-                "new_sources": new_files,
-                "old_verified": bool(old_files),
-                "signal_score": signal_score,
-                "risk_signals": risk_signals,
-                "custom_loc": count_custom_loc(new_files),
-            }
-        )
-
-    last_blocks[str(chain.chain_id)] = last_handled_block if hit_cap else latest_block
-    return results
-
-
-def scan_proxy_upgrades(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Scan all configured EVM chains for verified EIP-1967 proxy upgrades."""
-    all_upgrades: list[dict[str, Any]] = []
-    for chain in EVM_CHAINS.values():
+            sr = score_upgrade(old_files, new_files)
+            score = sr.score
+            signals = sr.signals
+            matched_added = sr.matched_added_lines
+            removed_guards = sr.removed_guard_lines
+        else:
+            from src.diffing import score_whole_source
+            sr = score_whole_source(new_files)
+            score = sr.score
+            signals = sr.signals
+    else:
         try:
-            upgrades = _scan_chain_upgrades(chain, state)
-            all_upgrades.extend(upgrades)
-        except Exception as exc:
-            print(f"[proxy_diff] Warning: failed scanning {chain.name}: {exc}")
-    return all_upgrades
+            old_code = pool.get_code(ev.old_impl, ev.block_number - 1) if ev.old_impl else "0x"
+            new_code = pool.get_code(ev.new_impl, ev.block_number) if ev.new_impl else "0x"
+            bytecode_delta = diff_bytecode(old_code, new_code)
+            if bytecode_delta.get("new_dangerous_opcodes"):
+                score = max(score, MIN_SIGNAL_SCORE)
+                signals.append(f"New opcodes in unverified bytecode: {bytecode_delta['new_dangerous_opcodes']}")
+        except RpcError:
+            pass
+
+    return {
+        "alert_type": status_label,
+        "dedupe_key": f"{ev.dedupe_key}:{status_label}",
+        "classification": ev.classification,
+        "chain_id": chain.chain_id,
+        "chain_name": chain.name,
+        "rpc_url": getattr(pool, "urls", [chain.rpc_urls[0]])[0],
+        "proxy_address": ev.proxy_address,
+        "old_impl": ev.old_impl or "Unknown",
+        "new_impl": ev.new_impl,
+        "block_number": ev.block_number,
+        "tx_hash": ev.tx_hash,
+        "deth_url": chain.deth_url_template.format(address=ev.new_impl),
+        "proxy_deth_url": chain.deth_url_template.format(address=ev.proxy_address),
+        "explorer_url": chain.explorer_url_template.format(address=ev.proxy_address),
+        "diff_text": diff_text,
+        "added_lines": added_lines,
+        "removed_lines": removed_lines,
+        "new_sources": new_files,
+        "old_verified": bool(old_files),
+        "provider": provider,
+        "match_quality": match_quality,
+        "signal_score": score,
+        "risk_signals": signals,
+        "matched_added_lines": matched_added,
+        "removed_guard_lines": removed_guards,
+        "bytecode_delta": bytecode_delta,
+        "usd_value": val.usd_value,
+        "value_source": val.value_source,
+        "top_holdings": val.top_holdings,
+        "protocol_name": val.protocol_name,
+        "audits": val.audits,
+        "audit_links": val.audit_links,
+    }
+
+
+def _process_pending_sources(
+    state: dict[str, Any],
+    pools: dict[int, RpcPool],
+    protocols: list[dict[str, Any]] | None,
+    now_ts: int,
+) -> int:
+    pending: dict[str, dict[str, Any]] = state.setdefault("pending_sources", {})
+    expired: list[dict[str, Any]] = state.setdefault("expired_unverified", [])
+    resolved_count = 0
+
+    for key in list(pending.keys()):
+        entry = pending[key]
+        first_ts = int(entry.get("first_seen_ts") or now_ts)
+        attempts = int(entry.get("attempts") or 0)
+        last_try = int(entry.get("last_attempt_ts") or 0)
+
+        if now_ts - first_ts > PENDING_MAX_AGE_SEC:
+            expired.append(entry)
+            pending.pop(key, None)
+            continue
+
+        wait_sec = PENDING_BACKOFF_SECS[min(attempts, len(PENDING_BACKOFF_SECS) - 1)]
+        if now_ts - last_try < wait_sec:
+            continue
+
+        cid = int(entry["chain_id"])
+        chain = EVM_CHAINS.get(cid)
+        pool = pools.get(cid)
+        if not chain or not pool:
+            continue
+
+        entry["attempts"] = attempts + 1
+        entry["last_attempt_ts"] = now_ts
+
+        res = fetch_verified_sources_detailed(cid, entry["new_impl"])
+        if res.status != "found" or not res.files:
+            continue
+
+        old_impl = entry.get("old_impl") or ""
+        old_files = fetch_verified_sources_detailed(cid, old_impl).files if old_impl else {}
+        ev = ClassifiedEvent(
+            classification=entry["classification"],
+            chain_id=cid,
+            proxy_address=entry["proxy_address"],
+            old_impl=old_impl,
+            new_impl=entry["new_impl"],
+            block_number=int(entry["block_number"]),
+            tx_hash=entry["tx_hash"],
+            log_index=0,
+            topic0="",
+        )
+        val = estimate_usd_value(pool, cid, ev.proxy_address, protocols=protocols)
+        alert = _build_upgrade_alert(
+            ev, chain, pool, val, old_files, res.files, res.match_quality, res.provider, "UPGRADE_VERIFIED"
+        )
+        if _passes_value_and_score(val, alert["signal_score"]):
+            enqueue_alert(state, alert)
+        pending.pop(key, None)
+        resolved_count += 1
+
+    return resolved_count
+
+
+def _check_watched_proxies_and_metamorphic(
+    state: dict[str, Any],
+    pools: dict[int, RpcPool],
+    now_ts: int,
+) -> list[dict[str, Any]]:
+    """Poll watched_proxies slots for silent upgrades + 1h metamorphic code-hash rechecks."""
+    alerts: list[dict[str, Any]] = []
+    watched: dict[str, dict[str, Any]] = state.setdefault("watched_proxies", {})
+    for key, meta in list(watched.items()):
+        cid = int(meta.get("chain_id") or 0)
+        pool = pools.get(cid)
+        chain = EVM_CHAINS.get(cid)
+        if not pool or not chain:
+            continue
+        addr = meta.get("proxy_address", "")
+        stored_impl = meta.get("impl", "")
+        if not addr or not stored_impl:
+            continue
+        try:
+            cur_impl = extract_address_from_word(pool.get_storage_at(addr, EIP1967_IMPL_SLOT, "latest"))
+        except RpcError:
+            continue
+        if cur_impl and cur_impl != stored_impl:
+            seen_key = f"{cid}:{addr}:{stored_impl}:{cur_impl}"
+            if seen_key not in state.get("seen_upgrades_map", {}):
+                state.setdefault("seen_upgrades_map", {})[seen_key] = now_ts
+                meta["impl"] = cur_impl
+                alerts.append(
+                    {
+                        "alert_type": "SILENT_UPGRADE",
+                        "dedupe_key": f"silent:{seen_key}",
+                        "classification": "SILENT_UPGRADE",
+                        "chain_id": cid,
+                        "chain_name": chain.name,
+                        "proxy_address": addr,
+                        "old_impl": stored_impl,
+                        "new_impl": cur_impl,
+                        "deth_url": chain.deth_url_template.format(address=cur_impl),
+                        "explorer_url": chain.explorer_url_template.format(address=addr),
+                    }
+                )
+
+    # 1h metamorphic code-hash recheck
+    meta_watch: dict[str, dict[str, Any]] = state.setdefault("metamorphic_watchlist", {})
+    for key in list(meta_watch.keys()):
+        entry = meta_watch[key]
+        if entry.get("checked"):
+            continue
+        if now_ts - int(entry.get("ts") or 0) < 3600:
+            continue
+        cid = int(entry.get("chain_id") or 0)
+        pool = pools.get(cid)
+        chain = EVM_CHAINS.get(cid)
+        if not pool or not chain:
+            continue
+        try:
+            new_hash = code_keccak(pool.get_code(entry["impl"], "latest"))
+        except RpcError:
+            continue
+        entry["checked"] = True
+        if new_hash and entry.get("code_hash") and new_hash != entry["code_hash"]:
+            alerts.append(
+                {
+                    "alert_type": "METAMORPHIC_REDEPLOY",
+                    "dedupe_key": f"metamorphic:{cid}:{entry['impl']}:{new_hash}",
+                    "chain_id": cid,
+                    "chain_name": chain.name,
+                    "proxy_address": entry.get("proxy_address", ""),
+                    "old_impl": entry["impl"],
+                    "new_impl": entry["impl"],
+                    "deth_url": chain.deth_url_template.format(address=entry["impl"]),
+                    "explorer_url": chain.explorer_url_template.format(address=entry["impl"]),
+                }
+            )
+    return alerts
+
+
+def scan_all_chains(
+    state: dict[str, Any],
+    protocols: list[dict[str, Any]] | None = None,
+    now: int | None = None,
+    run_deadline: float | None = None,
+) -> tuple[list[ScanResult], dict[str, Any]]:
+    """
+    Scan Ethereum, Optimism, Base, and Arbitrum for upgrades and timelock queues.
+    Returns (scan_results, stats_dict). Never silently skips block ranges.
+    """
+    now_ts = now or int(time.time())
+    deadline = run_deadline or (time.monotonic() + RUN_TIME_BUDGET_SEC)
+    cursors: dict[str, dict[str, Any]] = state.setdefault("cursors", {})
+    seen_map: dict[str, int] = state.setdefault("seen_upgrades_map", {})
+    pending: dict[str, dict[str, Any]] = state.setdefault("pending_sources", {})
+    watched: dict[str, dict[str, Any]] = state.setdefault("watched_proxies", {})
+    meta_watch: dict[str, dict[str, Any]] = state.setdefault("metamorphic_watchlist", {})
+
+    results: list[ScanResult] = []
+    pools: dict[int, RpcPool] = {}
+    stats: dict[str, Any] = {
+        "class_counts": {},
+        "digest_collapses": [],
+        "timelock_scheduled": 0,
+        "timelock_upgrades": 0,
+        "pending_resolved": 0,
+        "degraded_notes": [],
+    }
+
+    for cid, chain in EVM_CHAINS.items():
+        pool = RpcPool(cid)
+        pools[cid] = pool
+
+        try:
+            head = pool.block_number()
+        except RpcError as exc:
+            results.append(ScanResult(cid, 0, 0, ok=False, error=f"eth_blockNumber failed: {exc}"))
+            continue
+
+        finalized_head = max(0, head - chain.confirmations)
+        cur_entry = cursors.get(str(cid))
+        if isinstance(cur_entry, dict) and isinstance(cur_entry.get("last_finalized_scanned"), int):
+            last_done = int(cur_entry["last_finalized_scanned"])
+            # Overlap by confirmations for reorg safety
+            from_block = max(0, last_done - chain.confirmations + 1)
+        else:
+            lookback_blocks = int((FIRST_RUN_LOOKBACK_HOURS * 3600) / chain.block_time_sec)
+            from_block = max(0, finalized_head - lookback_blocks)
+
+        max_catchup_blocks = int((MAX_CATCHUP_HOURS * 3600) / chain.block_time_sec)
+        if finalized_head - from_block > max_catchup_blocks:
+            results.append(
+                ScanResult(
+                    cid,
+                    from_block,
+                    finalized_head,
+                    ok=False,
+                    error=f"Catch-up gap ({finalized_head - from_block} blocks) exceeds MAX_CATCHUP_HOURS={MAX_CATCHUP_HOURS}",
+                )
+            )
+            continue
+
+        if from_block > finalized_head:
+            results.append(ScanResult(cid, from_block, finalized_head, ok=True, logs_count=0))
+            continue
+
+        # Process in manageable sub-windows so partial progress is always persisted
+        step_blocks = max(pool.max_chunks.get(pool.urls[0], 1000) * 3, 2000)
+        cursor_blk = from_block
+        chain_logs_total = 0
+        chain_failed_err = ""
+
+        while cursor_blk <= finalized_head:
+            if time.monotonic() >= deadline:
+                chain_failed_err = f"Run time budget exceeded at block {cursor_blk}"
+                break
+
+            sub_end = min(cursor_blk + step_blocks - 1, finalized_head)
+            try:
+                logs = fetch_upgrade_logs(pool, cursor_blk, sub_end)
+                tl_upgrades, tl_count = scan_timelock_range(pool, cursor_blk, sub_end, state)
+                stats["timelock_scheduled"] += tl_count
+                stats["timelock_upgrades"] += len(tl_upgrades)
+            except RpcError as exc:
+                chain_failed_err = str(exc)
+                break
+
+            chain_logs_total += len(logs)
+
+            # Classify logs
+            classified: list[ClassifiedEvent] = []
+            for log in logs:
+                ev = classify_upgrade_log(pool, log)
+                stats["class_counts"][ev.classification] = stats["class_counts"].get(ev.classification, 0) + 1
+                if ev.classification == "UNKNOWN_RETRY":
+                    chain_failed_err = f"Slot read failed at block {ev.block_number}: {ev.error}"
+                    break
+                classified.append(ev)
+
+            if chain_failed_err:
+                break
+
+            non_deploy, collapses = collapse_deploy_floods(classified)
+            stats["digest_collapses"].extend(collapses)
+
+            for ev in non_deploy:
+                if ev.classification == "REEMIT_SAME":
+                    continue
+                if ev.dedupe_key in seen_map:
+                    continue
+                seen_map[ev.dedupe_key] = now_ts
+
+                # Track watched proxy & 1h metamorphic hash
+                if ev.classification in {"REAL_UPGRADE", "BEACON_REPOINT", "BEACON_IMPL_UPGRADE"}:
+                    watched[f"{cid}:{ev.proxy_address}"] = {
+                        "chain_id": cid,
+                        "proxy_address": ev.proxy_address,
+                        "impl": ev.new_impl,
+                        "ts": now_ts,
+                    }
+                    try:
+                        chash = code_keccak(pool.get_code(ev.new_impl, ev.block_number))
+                        if chash:
+                            meta_watch[f"{cid}:{ev.new_impl}"] = {
+                                "chain_id": cid,
+                                "proxy_address": ev.proxy_address,
+                                "impl": ev.new_impl,
+                                "code_hash": chash,
+                                "ts": now_ts,
+                                "checked": False,
+                            }
+                    except RpcError:
+                        pass
+
+                val = estimate_usd_value(pool, cid, ev.proxy_address, protocols=protocols)
+                new_res = fetch_verified_sources_detailed(cid, ev.new_impl)
+                old_files = fetch_verified_sources_detailed(cid, ev.old_impl).files if ev.old_impl else {}
+
+                if new_res.status != "found":
+                    # Queue for retry (5m..6h up to 72h) and fire SOURCE_PENDING alert if valuable
+                    pending[ev.dedupe_key] = {
+                        "chain_id": cid,
+                        "classification": ev.classification,
+                        "proxy_address": ev.proxy_address,
+                        "old_impl": ev.old_impl,
+                        "new_impl": ev.new_impl,
+                        "block_number": ev.block_number,
+                        "tx_hash": ev.tx_hash,
+                        "first_seen_ts": now_ts,
+                        "last_attempt_ts": now_ts,
+                        "attempts": 0,
+                    }
+                    alert = _build_upgrade_alert(
+                        ev, chain, pool, val, old_files, {}, "", new_res.status, "SOURCE_PENDING"
+                    )
+                    if val.usd_value >= MIN_TARGET_USD or (val.unpriced and UNPRICED_POLICY == "alert"):
+                        enqueue_alert(state, alert)
+                    continue
+
+                alert = _build_upgrade_alert(
+                    ev,
+                    chain,
+                    pool,
+                    val,
+                    old_files,
+                    new_res.files,
+                    new_res.match_quality,
+                    new_res.provider,
+                    "REAL_UPGRADE",
+                )
+                if _passes_value_and_score(val, alert["signal_score"]):
+                    enqueue_alert(state, alert)
+
+            # Enqueue decoded timelock upgrades
+            for tl in tl_upgrades:
+                tl_key = f"timelock:{cid}:{tl.op_id or tl.tx_hash}"
+                if tl_key in seen_map:
+                    continue
+                seen_map[tl_key] = now_ts
+                val = estimate_usd_value(pool, cid, tl.proxy_address, protocols=protocols)
+                if not val.unpriced and val.usd_value < MIN_TARGET_USD:
+                    continue
+                if val.unpriced and UNPRICED_POLICY != "alert":
+                    continue
+                cur_impl = tl.extra.get("current_impl", "")
+                old_files = fetch_verified_sources_detailed(cid, cur_impl).files if cur_impl else {}
+                new_res = fetch_verified_sources_detailed(cid, tl.new_impl)
+                score_val = 0
+                signals: list[str] = []
+                diff_txt = ""
+                if new_res.status == "found" and old_files:
+                    diff_rep = compute_normalized_diff(old_files, new_res.files, cur_impl, tl.new_impl)
+                    diff_txt = diff_rep.diff_text
+                    sr = score_upgrade(old_files, new_res.files)
+                    score_val = sr.score
+                    signals = sr.signals
+                enqueue_alert(
+                    state,
+                    {
+                        "alert_type": "UPGRADE_QUEUED",
+                        "dedupe_key": tl_key,
+                        "chain_id": cid,
+                        "chain_name": chain.name,
+                        "proxy_address": tl.proxy_address,
+                        "timelock_address": tl.timelock_address,
+                        "old_impl": cur_impl or "Unknown",
+                        "new_impl": tl.new_impl,
+                        "delay_sec": tl.delay_sec,
+                        "op_id": tl.op_id,
+                        "signature": tl.signature,
+                        "diff_text": diff_txt,
+                        "signal_score": score_val,
+                        "risk_signals": signals,
+                        "usd_value": val.usd_value,
+                        "value_source": val.value_source,
+                        "top_holdings": val.top_holdings,
+                        "deth_url": chain.deth_url_template.format(address=tl.new_impl),
+                        "explorer_url": chain.explorer_url_template.format(address=tl.proxy_address),
+                    },
+                )
+
+            # Advance cursor ONLY after this sub-window succeeded cleanly
+            record_scanned_range(state, cid, cursor_blk, sub_end)
+            cursors[str(cid)] = {"last_finalized_scanned": sub_end, "updated": now_ts}
+            cursor_blk = sub_end + 1
+
+        if chain_failed_err:
+            results.append(
+                ScanResult(
+                    cid,
+                    from_block,
+                    finalized_head,
+                    ok=False,
+                    error=chain_failed_err,
+                    logs_count=chain_logs_total,
+                    degraded_notes=pool.degraded_notes,
+                )
+            )
+        else:
+            results.append(
+                ScanResult(
+                    cid,
+                    from_block,
+                    finalized_head,
+                    ok=True,
+                    logs_count=chain_logs_total,
+                    degraded_notes=pool.degraded_notes,
+                )
+            )
+        stats["degraded_notes"].extend(pool.degraded_notes)
+
+    stats["pending_resolved"] = _process_pending_sources(state, pools, protocols, now_ts)
+    for extra_alert in _check_watched_proxies_and_metamorphic(state, pools, now_ts):
+        enqueue_alert(state, extra_alert)
+
+    return results, stats

@@ -1,4 +1,4 @@
-"""Fresh launch & rapid TVL inflow discovery via DeFiLlama /protocols."""
+"""Fresh launch & rapid TVL inflow discovery via DeFiLlama /protocols (stateless change_1h/change_1d)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from src.config import (
     HTTP_HEADERS,
     HTTP_TIMEOUT,
     LLAMA_CHAIN_TO_ID,
-    SNAPSHOT_MIN_TVL_USD,
+    SURGE_1D_PCT,
+    SURGE_1H_PCT,
     SURGE_COOLDOWN_HOURS,
     SURGE_MAX_TVL_USD,
     SURGE_MIN_TVL_USD,
-    SURGE_PCT_THRESHOLD,
     TARGET_CHAINS,
 )
 
@@ -56,26 +56,21 @@ def _extract_target_chains(proto: dict[str, Any]) -> list[str]:
         chains = [str(proto["chain"]).strip()]
     else:
         chains = []
-
     return [c for c in chains if c.lower() in TARGET_CHAINS]
 
 
 def _extract_evm_target(proto: dict[str, Any], matched_chains: list[str]) -> tuple[int, str] | None:
-    """Extract (chain_id, address) from DeFiLlama's optional address field."""
     raw_addr = str(proto.get("address") or "").strip()
     if not raw_addr:
         return None
-
     addr_match = EVM_ADDR_RE.search(raw_addr)
     if not addr_match:
         return None
     address = addr_match.group(0)
-
     if ":" in raw_addr:
         prefix = raw_addr.split(":", 1)[0].strip().lower()
         if prefix in LLAMA_CHAIN_TO_ID:
             return LLAMA_CHAIN_TO_ID[prefix], address
-
     for chain in matched_chains:
         cid = LLAMA_CHAIN_TO_ID.get(chain.lower())
         if cid:
@@ -83,24 +78,30 @@ def _extract_evm_target(proto: dict[str, Any], matched_chains: list[str]) -> tup
     return None
 
 
-def scan_protocols(state: dict[str, Any], now: int | None = None) -> list[dict[str, Any]]:
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def evaluate_protocols_payload(
+    protocols: list[dict[str, Any]],
+    state: dict[str, Any],
+    now: int | None = None,
+) -> list[dict[str, Any]]:
     """
-    Poll DeFiLlama /protocols and detect:
+    Evaluate a DeFiLlama /protocols payload for:
       1. Fresh launches listed in last 72h with $200k <= TVL <= $30M
-      2. Rapid TVL inflows ($300k–$40M TVL) jumping >= 35% since previous run (with cooldown)
+      2. Rapid TVL surges using DeFiLlama's own change_1d (>= 35%) or change_1h (>= 15%)
     """
     now_ts = now or int(time.time())
     fresh_cutoff_ts = now_ts - (FRESH_MAX_AGE_HOURS * 3600)
     surge_cooldown_sec = SURGE_COOLDOWN_HOURS * 3600
 
-    resp = requests.get(DEFILLAMA_PROTOCOLS_URL, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    protocols = resp.json()
-    if not isinstance(protocols, list):
-        return []
-
     seen_slugs: set[str] = set(state.get("seen_slugs", []))
-    snapshots: dict[str, dict[str, Any]] = state.setdefault("tvl_snapshots", {})
     surge_last_alert: dict[str, int] = state.setdefault("tvl_surge_last_alert", {})
     alerts: list[dict[str, Any]] = []
 
@@ -112,10 +113,8 @@ def scan_protocols(state: dict[str, Any], now: int | None = None) -> list[dict[s
         if not slug:
             continue
 
-        raw_tvl = proto.get("tvl")
-        try:
-            tvl = float(raw_tvl) if raw_tvl is not None else 0.0
-        except (TypeError, ValueError):
+        tvl = _safe_float(proto.get("tvl"))
+        if tvl is None:
             continue
 
         matched_chains = _extract_target_chains(proto)
@@ -133,8 +132,7 @@ def scan_protocols(state: dict[str, Any], now: int | None = None) -> list[dict[s
         # 1. Fresh Launch Check
         is_fresh = (
             listed_at is not None
-            and listed_at >= fresh_cutoff_ts
-            and listed_at <= now_ts + 3600
+            and fresh_cutoff_ts <= listed_at <= now_ts + 3600
             and FRESH_MIN_TVL_USD <= tvl <= FRESH_MAX_TVL_USD
             and slug not in seen_slugs
         )
@@ -144,11 +142,12 @@ def scan_protocols(state: dict[str, Any], now: int | None = None) -> list[dict[s
             alerts.append(
                 {
                     "alert_type": "FRESH_LAUNCH",
+                    "dedupe_key": f"llama_fresh:{slug}",
                     "slug": slug,
                     "name": name,
                     "tvl": tvl,
-                    "prev_tvl": None,
-                    "pct_change": None,
+                    "change_1h": _safe_float(proto.get("change_1h")),
+                    "change_1d": _safe_float(proto.get("change_1d")),
                     "listed_at": listed_at,
                     "age_hours": max(0.0, (now_ts - listed_at) / 3600.0),
                     "chains": matched_chains,
@@ -160,51 +159,57 @@ def scan_protocols(state: dict[str, Any], now: int | None = None) -> list[dict[s
                 }
             )
 
-        # 2. Rapid TVL Inflow Check (with cooldown to prevent oscillation spam)
-        prev_entry = snapshots.get(slug)
-        if isinstance(prev_entry, dict):
-            try:
-                prev_tvl = float(prev_entry.get("tvl", 0.0))
-            except (TypeError, ValueError):
-                prev_tvl = 0.0
-        else:
-            prev_tvl = 0.0
-
+        # 2. Rapid TVL Inflow Check using DeFiLlama change_1h / change_1d
+        c1h = _safe_float(proto.get("change_1h"))
+        c1d = _safe_float(proto.get("change_1d"))
         last_surge_ts = int(surge_last_alert.get(slug, 0) or 0)
         in_cooldown = (now_ts - last_surge_ts) < surge_cooldown_sec
+
+        surged = (c1d is not None and c1d >= SURGE_1D_PCT) or (
+            c1h is not None and c1h >= SURGE_1H_PCT
+        )
 
         if (
             not is_fresh
             and not in_cooldown
-            and prev_tvl > 0
+            and surged
             and SURGE_MIN_TVL_USD <= tvl <= SURGE_MAX_TVL_USD
         ):
-            pct_change = (tvl - prev_tvl) / prev_tvl
-            if pct_change >= SURGE_PCT_THRESHOLD:
-                surge_last_alert[slug] = now_ts
-                alerts.append(
-                    {
-                        "alert_type": "TVL_SURGE",
-                        "slug": slug,
-                        "name": name,
-                        "tvl": tvl,
-                        "prev_tvl": prev_tvl,
-                        "pct_change": pct_change,
-                        "listed_at": listed_at,
-                        "age_hours": ((now_ts - listed_at) / 3600.0) if listed_at else None,
-                        "chains": matched_chains,
-                        "category": category,
-                        "url": url,
-                        "twitter": twitter,
-                        "llama_url": llama_url,
-                        "evm_target": evm_target,
-                    }
-                )
-
-        # Update TVL snapshot for next 15-min cycle
-        if tvl >= SNAPSHOT_MIN_TVL_USD:
-            snapshots[slug] = {"tvl": round(tvl, 2), "ts": now_ts}
-        elif slug in snapshots:
-            snapshots.pop(slug, None)
+            surge_last_alert[slug] = now_ts
+            alerts.append(
+                {
+                    "alert_type": "TVL_SURGE",
+                    "dedupe_key": f"llama_surge:{slug}:{now_ts // surge_cooldown_sec}",
+                    "slug": slug,
+                    "name": name,
+                    "tvl": tvl,
+                    "change_1h": c1h,
+                    "change_1d": c1d,
+                    "listed_at": listed_at,
+                    "age_hours": ((now_ts - listed_at) / 3600.0) if listed_at else None,
+                    "chains": matched_chains,
+                    "category": category,
+                    "url": url,
+                    "twitter": twitter,
+                    "llama_url": llama_url,
+                    "evm_target": evm_target,
+                }
+            )
 
     return alerts
+
+
+def fetch_protocols_list() -> list[dict[str, Any]]:
+    resp = requests.get(DEFILLAMA_PROTOCOLS_URL, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    payload = resp.json()
+    return payload if isinstance(payload, list) else []
+
+
+def scan_protocols(
+    state: dict[str, Any],
+    now: int | None = None,
+    protocols: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    data = protocols if protocols is not None else fetch_protocols_list()
+    return evaluate_protocols_payload(data, state, now=now)

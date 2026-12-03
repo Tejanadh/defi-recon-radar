@@ -1,0 +1,51 @@
+name: Radar Heartbeat
+
+on:
+  schedule:
+    - cron: "19 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install requests
+      - uses: actions/cache/restore@v4
+        with:
+          path: data/seen_state.json
+          key: recon-state-heartbeat
+          restore-keys: |
+            recon-state-
+      - name: Check last success timestamp
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: |
+          python - << 'PY'
+          import json, os, time, requests
+          from pathlib import Path
+          p = Path("data/seen_state.json")
+          last = 0
+          if p.exists():
+              try:
+                  last = int(json.loads(p.read_text()).get("last_success_ts") or 0)
+              except Exception:
+                  pass
+          age_min = int((time.time() - last) / 60) if last else 9999
+          if age_min > 90 and os.getenv("BOT_TOKEN") and os.getenv("CHAT_ID"):
+              requests.post(
+                  f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendMessage",
+                  json={"chat_id": os.environ["CHAT_ID"], "text": f"⚠️ RADAR STALE: last success {age_min} min ago"},
+                  timeout=10,
+              )
+          print(f"last_success_age_min={age_min}")
+          PY

@@ -1,33 +1,59 @@
 # DeFi Recon Radar
 
-Zero-cost, 24/7 serverless DeFi recon, EIP-1967 proxy upgrade diffing, post-hack contagion monitoring, and optional Gemini AI pre-audit Telegram engine built for **Private Responsible Disclosure & Founder Outreach**.
-
-Runs every 15 minutes via GitHub Actions (`*/15 * * * *`) using 100% free public APIs.
+High-precision, serverless DeFi recon, EIP-1967 / Beacon proxy upgrade diffing, pre-execution Timelock watcher, USD value filter, and optional Gemini AI pre-audit Telegram engine built for **Private Responsible Disclosure**.
 
 ## Architecture
 
-- **`src/radar.py`**: Polls DeFiLlama `/protocols` for:
-  - **Fresh Launches** (`listedAt` within 72h, `$200k <= TVL <= $30M`) on Base, Arbitrum, Ethereum, Solana, Optimism, and BSC.
-  - **Rapid TVL Inflows** (`$300k–$40M` TVL jumping `>= 35%` since previous snapshot).
-  - Extracts website, category, DeFiLlama link, and founder Twitter/X handle for direct outreach.
-- **`src/proxy_diff.py`**: Polls public RPCs (Base, Arbitrum, Ethereum) for EIP-1967 `Upgraded(address)` logs (`topic0: 0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b`), fetches verified old vs. new Solidity files from Sourcify, and generates a `difflib.unified_diff`.
-- **`src/hacks.py`**: Polls DeFiLlama `/hacks` for exploits in the last 14 days to track active attack vectors and feed contagion context into AI triage.
-- **`src/ai_triage.py`**: Optional (`GEMINI_API_KEY`) 2-stage security pre-audit via Gemini REST API (`gemini-2.5-flash` by default, configurable via `GEMINI_MODEL`):
-  1. Maps value entry/exit points and core invariants.
-  2. Checks ERC-4626 inflation/rounding, oracle staleness/decimals, access control regressions, callback reentrancy, and 14-day hack contagion patterns, outputting concise hypotheses, a Foundry verification test idea, and a read-only `cast` command.
-- **`src/telegram.py`**: Formats HTML Telegram alerts with `deth.net` instant VS Code source links, founder X handles, diff snippets, and AI pre-audit summaries.
-- **`data/seen_state.json`**: Committed back by GitHub Actions after each run so zero duplicate alerts fire.
+- **`src/rpc.py`**: Multi-endpoint JSON-RPC failover pool (`RpcPool`) with adaptive chunk halving, random secondary cross-checking, and loud failure (`ScanResult`).
+- **`src/classify.py`**: Archive-slot & `eth_getCode` classifier separating `REAL_UPGRADE`, `DEPLOY_INIT` (suppressed + clone-flood collapsed), `REEMIT_SAME`, `BEACON_PROXY_SET`, `BEACON_REPOINT`, `BEACON_IMPL_UPGRADE`, and `UNKNOWN_RETRY`.
+- **`src/sources.py`**: Multi-provider Solidity fetcher: **Sourcify v2** → **Etherscan V2** → **Blockscout v2** (with Cloudflare HTML challenge detection and 72h `pending_sources` retry queue).
+- **`src/diffing.py` & `src/filters.py`**: Normalized per-file diffing (CRLF/BOM/comments/SPDX/pragma/import-order insensitive), vendored library & flattened-block classifier, diff-only risk scoring (`score_upgrade`), and `PUSH4` bytecode selector diffing.
+- **`src/timelock.py`**: Pre-execution `CallScheduled` decoder for `upgradeTo`, `upgradeToAndCall`, `ProxyAdmin.upgrade`, and `upgradeAndCall`.
+- **`src/value.py`**: Target USD exposure estimator taking `max(Multicall3 holdings, proxy tokenSupply, DeFiLlama protocol TVL)`.
+- **`src/radar.py`**: Stateless DeFiLlama `/protocols` scanner using `change_1h` / `change_1d` (no per-run `tvl_snapshots`).
+- **`src/outbox.py` & `src/health.py`**: Persistent Telegram delivery outbox, gap-check interval tracker, and 6h rate-limited `RADAR DEGRADED` alerts.
 
-## Setup
+## Alert Classes
 
-1. Create a **private** GitHub repository and push this directory.
-2. Add GitHub Actions Secrets (**Settings → Secrets and variables → Actions**):
-   - `BOT_TOKEN` (required): Telegram bot token from `@BotFather`.
-   - `CHAT_ID` (required): Your Telegram user/group/channel ID.
-   - `GEMINI_API_KEY` (optional): Free key from Google AI Studio.
-   - `GEMINI_MODEL` (optional): Defaults to `gemini-2.5-flash`.
-3. Local connectivity test:
-   ```bash
-   pip install -r requirements.txt
-   python3 -m src.main --test
-   ```
+| Class | Meaning |
+|---|---|
+| `UPGRADE_QUEUED` | `TimelockController.CallScheduled` carrying an upgrade selector — days/hours of lead time before execution |
+| `REAL_UPGRADE` | Live EIP-1967 slot changed (`old != 0`, `old != new`) passing `MIN_TARGET_USD` and `MIN_SIGNAL_SCORE` |
+| `SOURCE_PENDING` | Live upgrade whose new implementation is not verified yet (queued for 72h retry + bytecode delta shown) |
+| `UPGRADE_VERIFIED` | Previously `SOURCE_PENDING` upgrade whose Solidity source just verified (diff attached) |
+| `BEACON_IMPL_UPGRADE` / `BEACON_REPOINT` | Beacon implementation changed or beacon proxy repointed |
+| `SILENT_UPGRADE` / `METAMORPHIC_REDEPLOY` | Watched proxy slot changed without an event, or runtime code hash changed within 1h |
+| `FRESH_VERIFIED` | Newly verified non-spam contract on Sourcify v2 scoring `>= MIN_SIGNAL_SCORE` |
+
+## Configuration & Secrets
+
+All secrets live in GitHub Actions Secrets or an untracked local `.env`:
+- **Required**: `BOT_TOKEN`, `CHAT_ID`
+- **Recommended**: `ETHERSCAN_API_KEY`
+- **Optional**: `GEMINI_API_KEY`, `GEMINI_MODEL`, `ENVIO_API_TOKEN`, `SAFE_API_KEY`, `HEALTHCHECK_URL`, `RPC_URLS_1`, `RPC_URLS_10`, `RPC_URLS_8453`, `RPC_URLS_42161`
+
+Key env-overridable thresholds (`src/config.py`):
+- `MIN_SIGNAL_SCORE` (default `4`)
+- `MIN_TARGET_USD` (default `500000`)
+- `UNPRICED_POLICY` (`digest` default, or `alert`)
+- `SURGE_1D_PCT` (`35`), `SURGE_1H_PCT` (`15`)
+- `FIRST_RUN_LOOKBACK_HOURS` (`24`), `MAX_CATCHUP_HOURS` (`72`)
+
+## Running Tests & Backtest
+
+```bash
+pip install -r requirements.txt
+bash scripts/check_no_secrets.sh
+PYTHONPATH=. pytest -q
+PYTHONPATH=. python -m scripts.preflight --chains all
+PYTHONPATH=. python scripts/backtest.py --chains 1,10,8453,42161 --hours 24
+```
+
+## Design References (Borrowed Monitor Techniques)
+- **Slot as source of truth** (`Upgraded` event treated as hint): `src/classify.py`
+- **BeaconUpgraded & beacon `implementation()` handling**: `src/classify.py`
+- **Persistent cursor + overlap ranges** (OpenZeppelin Monitor `BlockWatcherService` pattern): `src/proxy_diff.py`, `src/health.py`
+- **Pre-execution `CallScheduled` timelock alerts** (Hexagate/Hypernative/SmartAlert pattern): `src/timelock.py`
+- **Bytecode selector diff & 1h code-hash metamorphic recheck** (OAK-M03): `src/diffing.py`, `src/proxy_diff.py`
+- **USD exposure routing** (Hexagate/Hypernative severity filtering): `src/value.py`
+- **Independent multi-provider ground-truth backtest**: `tests/gt_oracle.py`, `scripts/backtest.py`
