@@ -32,6 +32,16 @@ def test_radar_surge_with_nulls_and_cooldown():
             "change_1d": 10.0,
             "listedAt": 1_700_000_000,
         },
+        {
+            "slug": "tothemoon",
+            "name": "Tothemoon",
+            "category": "CEX",
+            "chains": ["Ethereum", "Binance", "Arbitrum"],
+            "tvl": 3_210_000,
+            "change_1h": 17.892,
+            "change_1d": -6.706,
+            "listedAt": 1_700_000_000,
+        },
     ]
     state = {"seen_slugs": [], "tvl_surge_last_alert": {}}
     alerts = evaluate_protocols_payload(payload, state, now=1_750_000_000)
@@ -42,3 +52,25 @@ def test_radar_surge_with_nulls_and_cooldown():
     # Immediate rerun is suppressed by 12h cooldown
     alerts2 = evaluate_protocols_payload(payload, state, now=1_750_000_600)
     assert alerts2 == []
+
+
+def test_protocol_alert_percent_formatting():
+    from unittest.mock import patch
+    from src.telegram import send_protocol_alert
+
+    captured = []
+    with patch("src.telegram.send_message", side_effect=lambda txt: captured.append(txt) or True):
+        ok = send_protocol_alert(
+            {
+                "alert_type": "TVL_SURGE",
+                "name": "Topaz CL",
+                "category": "Dexs",
+                "chains": ["Base", "Ethereum"],
+                "tvl": 667_900,
+                "change_1h": -0.148587869,
+                "change_1d": 60.039657,
+                "llama_url": "https://defillama.com/protocol/topaz-cl",
+            }
+        )
+    assert ok is True
+    assert "(1h: -0.1%, 1d: +60.0%)" in captured[0]

@@ -123,6 +123,8 @@ def evaluate_protocols_payload(
 
         name = str(proto.get("name") or slug).strip()
         category = str(proto.get("category") or "Unknown").strip()
+        if category.lower() in {"cex", "chain"}:
+            continue
         url = str(proto.get("url") or "").strip()
         twitter = _normalize_twitter(proto.get("twitter"))
         llama_url = f"https://defillama.com/protocol/{slug}"

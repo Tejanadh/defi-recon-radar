@@ -212,7 +212,9 @@ def send_protocol_alert(alert: dict[str, Any], ai_report: dict[str, Any] | None 
     else:
         c1d = alert.get("change_1d")
         c1h = alert.get("change_1h")
-        lines.append(f"<b>TVL:</b> <code>{tvl_str}</code> (1h: {c1h}%, 1d: {c1d}%)")
+        c1h_s = f"{float(c1h):+.1f}%" if isinstance(c1h, (int, float)) else "n/a"
+        c1d_s = f"{float(c1d):+.1f}%" if isinstance(c1d, (int, float)) else "n/a"
+        lines.append(f"<b>TVL:</b> <code>{tvl_str}</code> (1h: {c1h_s}, 1d: {c1d_s})")
 
     twitter = alert.get("twitter") or ""
     if twitter:
