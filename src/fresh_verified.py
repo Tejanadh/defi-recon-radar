@@ -70,7 +70,7 @@ def _scan_chain_fresh_verified(chain: ChainConfig, state: dict[str, Any]) -> lis
         if src_hash in seen_hashes:
             continue
 
-        score_res = score_whole_source(res.files)
+        score_res = score_whole_source(res.files, contract_name=name)
         if score_res.score < MIN_SIGNAL_SCORE:
             continue
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -412,7 +413,9 @@ def score_upgrade(old_files: dict[str, str], new_files: dict[str, str]) -> Score
     _add_match(2, "New raw .call{value:...} in added code", re.compile(r"\.call\s*\{[^}]*value\s*:"))
 
     # New external/public state-changing function with no access control
-    _ACCESS_GUARD_RE = re.compile(r"\b(onlyOwner|onlyRole|onlyAdmin|onlyGovernance|auth|initializer|reinitializer|nonReentrant)\b")
+    _ACCESS_GUARD_RE = re.compile(
+        r"\b(only[A-Z][A-Za-z0-9_]*|auth|restricted|initializer|reinitializer|nonReentrant)\b"
+    )
     for idx, ln in enumerate(diff.added_code_lines):
         m_fn = re.search(r"function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:external|public)\b", ln)
         if not m_fn:
@@ -420,9 +423,9 @@ def score_upgrade(old_files: dict[str, str], new_files: dict[str, str]) -> Score
         fn_name = m_fn.group(1)
         if re.search(r"\b(view|pure)\b", ln) or _ACCESS_GUARD_RE.search(ln):
             continue
-        # Check the next few lines of the function body for inline msg.sender / _checkOwner auth
-        body_slice = "\n".join(diff.added_code_lines[idx : idx + 6])
-        if re.search(r"\b(msg\.sender\s*==|require\s*\(\s*msg\.sender|_checkOwner|_checkRole)\b", body_slice):
+        # Check the next few lines of the function body for inline msg.sender / initialized / role auth
+        body_slice = "\n".join(diff.added_code_lines[idx : idx + 8])
+        if _body_has_access_or_init_guard(body_slice):
             continue
         score += 4
         signals.append(f"New unguarded external/public function {fn_name}() (+4)")
@@ -458,11 +461,235 @@ def score_upgrade(old_files: dict[str, str], new_files: dict[str, str]) -> Score
     )
 
 
-def score_whole_source(sol_files: dict[str, str]) -> ScoreResult:
+_HEADER_GUARD_RE = re.compile(
+    r"\b(initializer|reinitializer|only[A-Z][A-Za-z0-9_]*|auth|restricted|requiresAuth)\b"
+)
+_MSG_SENDER_REQUIRE_RE = re.compile(
+    r"\brequire\s*\([^;]*(?:\bmsg\.sender\b\s*(?:==|!=)\s*[A-Za-z_][A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*\s*(?:==|!=)\s*\bmsg\.sender\b)"
+)
+_MSG_SENDER_IF_REVERT_RE = re.compile(
+    r"\bif\s*\([^)]*(?:\bmsg\.sender\b\s*(?:!=|==)\s*[A-Za-z_][A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*\s*(?:!=|==)\s*\bmsg\.sender\b|!\s*\([^)]*\bmsg\.sender\b)[^)]*\)\s*(?:\{[^}]*)?\brevert\b",
+    flags=re.DOTALL,
+)
+_INITIALIZED_REQUIRE_RE = re.compile(
+    r"\brequire\s*\([^;]*(?:!\s*_?initialized\b|\b_?initialized\s*==\s*false\b|\bfalse\s*==\s*_?initialized\b)",
+    flags=re.IGNORECASE,
+)
+_INITIALIZED_IF_REVERT_RE = re.compile(
+    r"(?:\bif\s*\([^)]*\b_?initialized\b(?:\s*==\s*true)?[^)]*\)\s*(?:\{[^}]*)?\brevert\b|\brevert\s+AlreadyInitialized\s*\()",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+_OZ_PROXY_TEMPLATES = {
+    "ERC1967Proxy",
+    "TransparentUpgradeableProxy",
+    "BeaconProxy",
+    "UpgradeableBeacon",
+    "ProxyAdmin",
+}
+
+_UNISWAP_V2_TEMPLATES = {
+    "UniswapV2Pair",
+    "UniswapV2Factory",
+    "UniswapV2ERC20",
+}
+
+_TEMPLATE_BYTECODE_SHAS: dict[str, set[str]] = {
+    "UniswapV2Pair": {"8b5db55fa9ab3b95", "0b09ff20a879ebff"},
+    "UniswapV2Factory": {"3abc53f12a9cb8ae", "ef4ed2c79c402de4"},
+}
+
+_TEMPLATE_NORM_SOURCE_SHAS: dict[str, set[str]] = {
+    "UniswapV2Pair": {"fe1e9b61fdf3bd80"},
+    "UniswapV2Factory": {"4057d14db071595c"},
+}
+
+_UNISWAP_V2_PAIR_SELECTORS = {
+    "0x017e7e58", "0x022c0d9f", "0x06fdde03", "0x0902f1ac", "0x095ea7b3", "0x0dfe1681",
+    "0x18160ddd", "0x23b872dd", "0x30adf81f", "0x313ce567", "0x3644e515", "0x485cc955",
+    "0x5909c0d5", "0x5a3d5493", "0x6a627842", "0x70a08231", "0x7464fc3d", "0x7ecebe00",
+    "0x89afcb44", "0x95d89b41", "0xa9059cbb", "0xba9a7a56", "0xbc25cf77", "0xc45a0155",
+    "0xd21220a7", "0xd505accf", "0xdd62ed3e", "0xfff6cae9",
+}
+
+_UNISWAP_V2_FACTORY_SELECTORS = {
+    "0x017e7e58", "0x022c0d9f", "0x06fdde03", "0x0902f1ac", "0x094b7415", "0x095ea7b3",
+    "0x0dfe1681", "0x18160ddd", "0x1e3dd18b", "0x23b872dd", "0x30adf81f", "0x313ce567",
+    "0x3644e515", "0x485cc955", "0x574f2ba3", "0x5909c0d5", "0x5a3d5493", "0x6a627842",
+    "0x70a08231", "0x7464fc3d", "0x7ecebe00", "0x89afcb44", "0x95d89b41", "0xa2e74af6",
+    "0xa9059cbb", "0xba9a7a56", "0xbc25cf77", "0xc45a0155", "0xc9c65396", "0xd21220a7",
+    "0xd505accf", "0xdd62ed3e", "0xe6a43905", "0xf46901ed", "0xfff6cae9",
+}
+
+
+def _body_has_access_or_init_guard(body: str) -> bool:
+    return bool(
+        _MSG_SENDER_REQUIRE_RE.search(body)
+        or _MSG_SENDER_IF_REVERT_RE.search(body)
+        or _INITIALIZED_REQUIRE_RE.search(body)
+        or _INITIALIZED_IF_REVERT_RE.search(body)
+        or re.search(r"\b(?:_checkOwner|_checkRole)\s*\(", body)
+    )
+
+
+def _has_unguarded_initialize(code: str) -> bool:
+    """
+    Return True if any concrete initialize*() implementation in `code` lacks all of:
+    - initializer / reinitializer modifier
+    - onlyOwner / onlyRole / onlyAdmin style modifier
+    - require or if/revert checking msg.sender against stored address / immutable
+    - initialized bool check that reverts when already set
+    """
+    fn_re = re.compile(r"\bfunction\s+(?:initialize(?:V\d+)?|reinitialize[A-Za-z0-9_]*)\s*\(")
+    for m in fn_re.finditer(code):
+        start = m.start()
+        brace_idx = code.find("{", m.end())
+        semi_idx = code.find(";", m.end())
+        if brace_idx == -1 or (semi_idx != -1 and semi_idx < brace_idx):
+            continue  # interface / abstract declaration
+        header = code[start:brace_idx]
+        if _HEADER_GUARD_RE.search(header):
+            continue
+
+        # Balanced brace extraction for the function body
+        depth = 0
+        end_idx = brace_idx
+        n = len(code)
+        for pos in range(brace_idx, n):
+            ch = code[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = pos
+                    break
+        body = code[brace_idx + 1 : end_idx]
+        if _body_has_access_or_init_guard(body):
+            continue
+        return True
+    return False
+
+
+def _stripped_bytecode_sha16(bytecode_hex: str) -> tuple[str, str]:
+    clean = bytecode_hex.removeprefix("0x").strip().lower()
+    if not clean or len(clean) % 2 != 0:
+        return "", ""
+    try:
+        raw = bytes.fromhex(clean)
+    except ValueError:
+        return "", ""
+    full_sha = hashlib.sha256(raw).hexdigest()[:16]
+    stripped_sha = full_sha
+    if len(raw) >= 4:
+        cbor_len = int.from_bytes(raw[-2:], "big")
+        if 20 < cbor_len < 100 and len(raw) > cbor_len + 2:
+            stripped_sha = hashlib.sha256(raw[: -cbor_len - 2]).hexdigest()[:16]
+    return full_sha, stripped_sha
+
+
+def is_known_template(
+    sol_files: dict[str, str],
+    contract_name: str = "",
+    bytecode: str = "",
+) -> bool:
+    """
+    Return True when both contract name AND (bytecode OR normalized source) match
+    a known standard template (UniswapV2Pair/Factory, OpenZeppelin proxy, or repo canonical template).
+    """
+    custom = {p: c for p, c in sol_files.items() if not is_library(p, c)}
+    declared_contracts: list[str] = []
+    for code in custom.values():
+        for kind, cname in _TOP_DECL_RE.findall(strip_comments(code)):
+            if kind == "contract":
+                declared_contracts.append(cname)
+
+    known_names = _UNISWAP_V2_TEMPLATES | _OZ_PROXY_TEMPLATES | CANONICAL_LIBRARY_BLOCKS
+    clean_name = contract_name.strip().removesuffix(".sol")
+    candidate_names = [n for n in ([clean_name] if clean_name else declared_contracts) if n in known_names]
+    if not candidate_names:
+        return False
+
+    # 1. Bytecode verification (exact/CBOR-stripped hash or canonical selector set)
+    if bytecode:
+        full_sha, stripped_sha = _stripped_bytecode_sha16(bytecode)
+        sels, ops = extract_selectors_and_opcodes(bytecode)
+        for tname in candidate_names:
+            known_shas = _TEMPLATE_BYTECODE_SHAS.get(tname, set())
+            if full_sha in known_shas or stripped_sha in known_shas:
+                return True
+            if tname == "UniswapV2Pair" and sels == _UNISWAP_V2_PAIR_SELECTORS and not (ops & {"DELEGATECALL", "SELFDESTRUCT"}):
+                return True
+            if tname == "UniswapV2Factory" and sels == _UNISWAP_V2_FACTORY_SELECTORS and "DELEGATECALL" not in ops and "SELFDESTRUCT" not in ops:
+                return True
+
+    # 2. Normalized source verification against standard templates
+    if not custom:
+        return True
+    cleaned_all = strip_comments("\n".join(custom.values()))
+    norm_shas = {
+        hashlib.sha256(_code_equality_key(src).encode("utf-8")).hexdigest()[:16]
+        for src in custom.values()
+    }
+    for tname in candidate_names:
+        if norm_shas & _TEMPLATE_NORM_SOURCE_SHAS.get(tname, set()):
+            return True
+
+        if tname == "UniswapV2Pair":
+            allowed_decls = {"UniswapV2Pair", "UniswapV2ERC20", "UQ112x112", "SafeMath", "Math"}
+            if (
+                all(d in allowed_decls for d in declared_contracts)
+                and not _has_unguarded_initialize(cleaned_all)
+                and all(fn in cleaned_all for fn in ("function initialize(", "function mint(", "function burn(", "function swap("))
+                and not re.search(r"\b(delegatecall|selfdestruct)\s*\(", cleaned_all)
+            ):
+                return True
+
+        if tname == "UniswapV2Factory":
+            allowed_decls = {"UniswapV2Factory", "UniswapV2Pair", "UniswapV2ERC20", "UQ112x112", "SafeMath", "Math"}
+            if (
+                all(d in allowed_decls for d in declared_contracts)
+                and "function createPair(" in cleaned_all
+                and "feeToSetter" in cleaned_all
+                and not _has_unguarded_initialize(cleaned_all)
+                and not re.search(r"\b(delegatecall|selfdestruct)\s*\(", cleaned_all)
+            ):
+                return True
+
+        if tname == "UniswapV2ERC20":
+            allowed_decls = {"UniswapV2ERC20", "SafeMath"}
+            if (
+                all(d in allowed_decls for d in declared_contracts)
+                and "function permit(" in cleaned_all
+                and not re.search(r"\b(delegatecall|selfdestruct)\s*\(", cleaned_all)
+            ):
+                return True
+
+        if tname in (_OZ_PROXY_TEMPLATES | CANONICAL_LIBRARY_BLOCKS):
+            allowed_decls = _OZ_PROXY_TEMPLATES | CANONICAL_LIBRARY_BLOCKS
+            if (
+                declared_contracts
+                and all(d in allowed_decls for d in declared_contracts)
+                and not _has_unguarded_initialize(cleaned_all)
+                and "selfdestruct(" not in cleaned_all
+            ):
+                return True
+
+    return False
+
+
+def score_whole_source(
+    sol_files: dict[str, str],
+    contract_name: str = "",
+    bytecode: str = "",
+) -> ScoreResult:
     """
     Score non-library files for fresh-verified contracts.
-    Returns score 0 if no non-library code exists (never falls back to scoring libraries).
+    Returns score 0 for known standard templates or library-only uploads.
     """
+    if is_known_template(sol_files, contract_name=contract_name, bytecode=bytecode):
+        return ScoreResult(score=0, signals=[])
+
     custom = {p: c for p, c in sol_files.items() if not is_library(p, c)}
     if not custom:
         return ScoreResult(score=0, signals=[])
@@ -508,7 +735,7 @@ def score_whole_source(sol_files: dict[str, str]) -> ScoreResult:
         score += 3
         signals.append("External swap/flashloan callback without nonReentrant (+3)")
 
-    if re.search(r"function\s+initialize\s*\(", code) and "initializer" not in code:
+    if _has_unguarded_initialize(code):
         score += 4
         signals.append("initialize() missing initializer modifier (+4)")
 

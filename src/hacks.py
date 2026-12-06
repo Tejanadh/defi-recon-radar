@@ -7,7 +7,76 @@ from typing import Any
 
 import requests
 
-from src.config import DEFILLAMA_HACKS_URL, HACKS_LOOKBACK_DAYS, HTTP_HEADERS, HTTP_TIMEOUT
+from src.config import (
+    CONTAGION_CHAINS,
+    CONTAGION_MIN_LOSS_USD,
+    DEFILLAMA_HACKS_URL,
+    HACKS_LOOKBACK_DAYS,
+    HTTP_HEADERS,
+    HTTP_TIMEOUT,
+)
+
+_CHAIN_ALIASES: dict[str, set[str]] = {
+    "bsc": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+    "binance": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+    "bnb chain": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+    "bnb smart chain": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+    "binance smart chain": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+    "bnb": {"bsc", "binance", "bnb chain", "bnb smart chain", "binance smart chain", "bnb"},
+}
+
+_EXCLUDED_CONTAGION_VECTORS = {
+    "key compromise",
+    "frontend & infrastructure",
+}
+
+
+def _chain_matches_contagion(chain_name: str, allowed_chains: set[str]) -> bool:
+    norm = chain_name.strip().lower()
+    if not norm:
+        return False
+    allowed_lower = {c.strip().lower() for c in allowed_chains}
+    if norm in allowed_lower:
+        return True
+    aliases = _CHAIN_ALIASES.get(norm)
+    return bool(aliases and (aliases & allowed_lower))
+
+
+def is_contagion_alert_eligible(hack: dict[str, Any]) -> bool:
+    """
+    Return True only if an exploit passes contagion chain, vector, and loss filters:
+    - At least one chain matches CONTAGION_CHAINS (case-insensitive, BSC/Binance/BNB aliases)
+    - Vector is not Key Compromise or Frontend & Infrastructure (non-code exploits)
+    - Known loss >= CONTAGION_MIN_LOSS_USD (or Undisclosed when chain & vector pass)
+    """
+    chains = hack.get("chains") or []
+    if isinstance(chains, str):
+        chains = [chains]
+    if not any(_chain_matches_contagion(str(c), CONTAGION_CHAINS) for c in chains):
+        return False
+
+    classification = str(hack.get("classification") or "").strip().lower()
+    technique = str(hack.get("technique") or "").strip().lower()
+    if (
+        classification in _EXCLUDED_CONTAGION_VECTORS
+        or "key compromise" in classification
+        or "frontend" in classification
+        or "private key" in technique
+        or "supply chain" in technique
+    ):
+        return False
+
+    raw_amt = hack.get("amount_usd")
+    try:
+        amount_usd = float(raw_amt) if raw_amt is not None else 0.0
+    except (TypeError, ValueError):
+        amount_usd = 0.0
+
+    # Undisclosed loss (<= 0): keep only because chain & vector already passed above
+    if amount_usd <= 0:
+        return True
+
+    return amount_usd >= CONTAGION_MIN_LOSS_USD
 
 
 def _normalize_timestamp(raw_ts: Any) -> int | None:
@@ -65,7 +134,9 @@ def fetch_recent_hacks(state: dict[str, Any], now: int | None = None) -> tuple[l
         technique = str(item.get("technique") or "Unknown").strip()
         classification = str(item.get("classification") or "Unknown").strip()
         source_url = str(item.get("source") or "").strip()
-        hack_id = f"{name.lower()}:{hack_ts}"
+        norm_name = " ".join(name.lower().split())
+        hack_id = f"{norm_name}:{hack_ts}"
+        day_key = f"{norm_name}:{hack_ts // 86400}"
 
         record = {
             "id": hack_id,
@@ -80,10 +151,16 @@ def fetch_recent_hacks(state: dict[str, Any], now: int | None = None) -> tuple[l
         }
         recent_hacks.append(record)
 
-        if hack_id not in seen_hacks:
+        if (
+            is_contagion_alert_eligible(record)
+            and hack_id not in seen_hacks
+            and day_key not in seen_hacks
+        ):
             new_hacks.append(record)
             seen_hacks.add(hack_id)
+            seen_hacks.add(day_key)
             state.setdefault("seen_hacks", []).append(hack_id)
+            state["seen_hacks"].append(day_key)
 
     recent_hacks.sort(key=lambda x: x["date"], reverse=True)
     new_hacks.sort(key=lambda x: x["date"], reverse=True)

@@ -81,6 +81,27 @@ SURGE_COOLDOWN_HOURS = 12
 
 # Contagion Feed
 HACKS_LOOKBACK_DAYS = 14
+CONTAGION_CHAINS: set[str] = {
+    "solana",
+    "ethereum",
+    "base",
+    "arbitrum",
+    "optimism",
+    "polygon",
+    "bsc",
+    "binance",
+    "bnb chain",
+    "avalanche",
+    "blast",
+    "linea",
+    "scroll",
+    "zksync",
+    "mantle",
+    "sonic",
+    "berachain",
+    "apechain",
+}
+CONTAGION_MIN_LOSS_USD = float(os.getenv("CONTAGION_MIN_LOSS_USD", "100000"))
 
 # Cursor & Catch-up Policy
 FIRST_RUN_LOOKBACK_HOURS = int(os.getenv("FIRST_RUN_LOOKBACK_HOURS", "1"))

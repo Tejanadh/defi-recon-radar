@@ -144,3 +144,91 @@ def test_modified_oz_delegatecall_fires_and_library_only_scores_zero():
 
     assert custom_sources_only(old_lib) == {}
     assert score_whole_source(old_lib).score == 0
+
+
+def test_initialize_guard_variants_and_unguarded():
+    from src.diffing import is_known_template
+
+    # 1. UniswapV2Pair-style require(msg.sender == factory) on a non-template contract scores 0
+    v2_style = {
+        "contracts/CustomPair.sol": (
+            "contract CustomPair {\n"
+            "    address public factory;\n"
+            "    address public token0;\n"
+            "    constructor() { factory = msg.sender; }\n"
+            "    function initialize(address _token0) external {\n"
+            "        require(msg.sender == factory, 'FORBIDDEN');\n"
+            "        token0 = _token0;\n"
+            "    }\n"
+            "}\n"
+        )
+    }
+    res_v2 = score_whole_source(v2_style)
+    assert res_v2.score == 0, f"Unexpected signals: {res_v2.signals}"
+
+    # 2. Additional guard forms: onlyOwner, if/revert msg.sender, initializer/reinitializer, initialized bool
+    guarded_variants = {
+        "only_owner": "contract A { function initialize(address a) external onlyOwner { owner = a; } }",
+        "only_role": "contract A { function initialize(address a) external onlyRole(ADMIN_ROLE) { owner = a; } }",
+        "only_admin": "contract A { function initialize(address a) external onlyAdmin { owner = a; } }",
+        "reinitializer": "contract A { function initializeV2(address a) public reinitializer(2) { owner = a; } }",
+        "if_revert_sender": "contract A { address immutable factory; function initialize(address a) external { if (msg.sender != factory) revert Forbidden(); token0 = a; } }",
+        "bool_require": "contract A { bool private initialized; function initialize(address a) external { require(!initialized, 'init'); initialized = true; owner = a; } }",
+        "bool_if_revert": "contract A { bool private initialized; function initialize(address a) external { if (initialized) revert AlreadyInit(); initialized = true; owner = a; } }",
+    }
+    for name, src in guarded_variants.items():
+        res = score_whole_source({f"{name}.sol": src})
+        assert not any("initialize()" in s for s in res.signals), f"{name} flagged: {res.signals}"
+
+    # 3. initialize() with no guard at all still scores +4
+    unguarded = {
+        "contracts/BadVault.sol": (
+            "contract BadVault {\n"
+            "    address public owner;\n"
+            "    function initialize(address _owner) external {\n"
+            "        owner = _owner;\n"
+            "    }\n"
+            "}\n"
+        )
+    }
+    res_bad = score_whole_source(unguarded)
+    assert res_bad.score >= 4
+    assert "initialize() missing initializer modifier (+4)" in res_bad.signals
+
+    # 4. Known template (standard UniswapV2Pair & OZ Proxy) skips custom scoring; tampered fork does not
+    standard_pair = {
+        "UniswapV2Pair.sol": (
+            "contract UniswapV2Pair {\n"
+            "    address public factory;\n"
+            "    function initialize(address _t0, address _t1) external {\n"
+            "        require(msg.sender == factory, 'UniswapV2: FORBIDDEN');\n"
+            "    }\n"
+            "    function mint(address to) external returns (uint liquidity) { liquidity = 0; }\n"
+            "    function burn(address to) external returns (uint a0, uint a1) { a0 = 0; a1 = 0; }\n"
+            "    function swap(uint a0, uint a1, address to, bytes calldata data) external {}\n"
+            "}\n"
+        )
+    }
+    assert is_known_template(standard_pair, contract_name="UniswapV2Pair")
+    assert score_whole_source(standard_pair, contract_name="UniswapV2Pair").score == 0
+
+    tampered_pair = {
+        "UniswapV2Pair.sol": (
+            "contract UniswapV2Pair {\n"
+            "    function initialize(address _t0, address _t1) external { token0 = _t0; }\n"
+            "    function drain(address to) external { selfdestruct(payable(to)); }\n"
+            "}\n"
+        )
+    }
+    assert not is_known_template(tampered_pair, contract_name="UniswapV2Pair")
+    assert score_whole_source(tampered_pair, contract_name="UniswapV2Pair").score >= 4
+
+    oz_proxy = {
+        "ERC1967Proxy.sol": (
+            "contract ERC1967Proxy {\n"
+            "    constructor(address logic, bytes memory data) payable {}\n"
+            "}\n"
+        )
+    }
+    assert is_known_template(oz_proxy, contract_name="ERC1967Proxy")
+    assert score_whole_source(oz_proxy, contract_name="ERC1967Proxy").score == 0
