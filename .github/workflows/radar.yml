@@ -2,7 +2,7 @@ name: DeFi Recon Radar
 
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "8,38 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   recon:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -31,7 +31,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Restore recon state cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: data/seen_state.json
           key: recon-state-${{ github.run_id }}
@@ -63,3 +63,34 @@ jobs:
           RPC_URLS_8453: ${{ secrets.RPC_URLS_8453 }}
           RPC_URLS_42161: ${{ secrets.RPC_URLS_42161 }}
         run: python -m src.main
+
+      - name: Save recon state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/seen_state.json
+          key: recon-state-${{ github.run_id }}
+
+      - name: Send Telegram heartbeat
+        if: always()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: |
+          python - << 'PY'
+          import os, pathlib, requests
+          bot = os.getenv("BOT_TOKEN", "").strip()
+          chat = os.getenv("CHAT_ID", "").strip()
+          if not bot or not chat:
+              raise SystemExit(0)
+          p = pathlib.Path("/tmp/radar_status.txt")
+          if p.exists():
+              msg = p.read_text(encoding="utf-8").strip()
+          else:
+              msg = "radar FAILED: preflight or workflow error (${{ job.status }})"
+          requests.post(
+              f"https://api.telegram.org/bot{bot}/sendMessage",
+              json={"chat_id": chat, "text": msg},
+              timeout=10,
+          )
+          PY

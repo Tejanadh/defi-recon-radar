@@ -321,7 +321,7 @@ def compute_normalized_diff(
 
 _GUARD_PATTERNS = (
     ("Removed nonReentrant guard", re.compile(r"\bnonReentrant\b"), 4),
-    ("Removed access modifier (onlyOwner/onlyRole)", re.compile(r"\b(onlyOwner|onlyRole)\b"), 3),
+    ("Removed access modifier (onlyOwner/onlyRole/auth)", re.compile(r"\b(onlyOwner|onlyRole|onlyAdmin|onlyGovernance|auth)\b"), 4),
     ("Removed pause guard (whenNotPaused)", re.compile(r"\bwhenNotPaused\b"), 3),
     ("Removed initializer/reinitializer guard", re.compile(r"\b(initializer|reinitializer)\b"), 3),
     ("Removed _disableInitializers() from constructor", re.compile(r"_disableInitializers\s*\("), 3),
@@ -407,18 +407,27 @@ def score_upgrade(old_files: dict[str, str], new_files: dict[str, str]) -> Score
     if re.search(r"\b(uniswapV3SwapCallback|receiveFlashLoan|onFlashLoan|onERC721Received)\b", added_text) and "nonReentrant" not in added_text:
         _add_match(3, "External callback added without nonReentrant", re.compile(r"\b(uniswapV3SwapCallback|receiveFlashLoan|onFlashLoan|onERC721Received)\b"))
 
-    _add_match(3, "New delegatecall() in added code", re.compile(r"\bdelegatecall\s*\("))
-    _add_match(3, "New selfdestruct() in added code", re.compile(r"\bselfdestruct\s*\("))
+    _add_match(4, "New delegatecall() in added code", re.compile(r"\bdelegatecall\s*\("))
+    _add_match(4, "New selfdestruct() in added code", re.compile(r"\bselfdestruct\s*\("))
     _add_match(2, "New raw .call{value:...} in added code", re.compile(r"\.call\s*\{[^}]*value\s*:"))
 
-    # New initialize/reinitializer without access control
-    for ln in diff.added_code_lines:
-        if re.search(r"function\s+(initialize\w*|reinitialize\w*)\s*\(", ln):
-            if not re.search(r"\b(initializer|reinitializer|onlyOwner|onlyRole)\b", ln):
-                score += 4
-                signals.append("New initialize/reinitializer function without guard (+4)")
-                matched_lines.append(ln)
-                break
+    # New external/public state-changing function with no access control
+    _ACCESS_GUARD_RE = re.compile(r"\b(onlyOwner|onlyRole|onlyAdmin|onlyGovernance|auth|initializer|reinitializer|nonReentrant)\b")
+    for idx, ln in enumerate(diff.added_code_lines):
+        m_fn = re.search(r"function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:external|public)\b", ln)
+        if not m_fn:
+            continue
+        fn_name = m_fn.group(1)
+        if re.search(r"\b(view|pure)\b", ln) or _ACCESS_GUARD_RE.search(ln):
+            continue
+        # Check the next few lines of the function body for inline msg.sender / _checkOwner auth
+        body_slice = "\n".join(diff.added_code_lines[idx : idx + 6])
+        if re.search(r"\b(msg\.sender\s*==|require\s*\(\s*msg\.sender|_checkOwner|_checkRole)\b", body_slice):
+            continue
+        score += 4
+        signals.append(f"New unguarded external/public function {fn_name}() (+4)")
+        matched_lines.append(ln)
+        break
 
     if re.search(r"function\s+_authorizeUpgrade\b|upgradeTo(AndCall)?\s*\(", added_text):
         score += 2
@@ -507,7 +516,10 @@ def score_whole_source(sol_files: dict[str, str]) -> ScoreResult:
         score += 3
         signals.append("selfdestruct() present (+3)")
 
-    if re.search(r"\.\s*transferFrom\s*\(", code) and "SafeERC20" not in code:
+    if re.search(r"\.\s*transferFrom\s*\(", code) and not re.search(
+        r"\b(SafeERC20|doTransferIn|doTransferOut|_safeTransfer|safeTransferFrom|safeTransfer)\b",
+        code,
+    ):
         score += 2
         signals.append("Raw transferFrom() without SafeERC20 (+2)")
 

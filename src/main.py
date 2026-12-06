@@ -180,10 +180,22 @@ def run_pipeline(dry_run: bool = False, no_network_writes: bool = False) -> int:
         if not no_network_writes and should_send_degraded(state, err_key, now=now_ts):
             send_message(f"⚠️ <b>RADAR DEGRADED</b>\n<code>{err_summary[:800]}</code>")
         save_state(state)
+        try:
+            with open("/tmp/radar_status.txt", "w", encoding="utf-8") as fh:
+                fh.write(f"radar FAILED: {err_summary[:200]}")
+        except OSError:
+            pass
         return 1
 
     state["last_success_ts"] = now_ts
     save_state(state)
+    ok_chains = sum(1 for r in scan_results if r.ok)
+    total_alerts = delivered + len(protocol_alerts) + len(new_hacks)
+    try:
+        with open("/tmp/radar_status.txt", "w", encoding="utf-8") as fh:
+            fh.write(f"radar ran: {ok_chains}/{len(scan_results)} chains ok, {total_alerts} alerts ({time.monotonic() - t0:.1f}s)")
+    except OSError:
+        pass
 
     if HEALTHCHECK_URL and not no_network_writes:
         try:

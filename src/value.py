@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
+
+_PRICE_CACHE: dict[str, tuple[float, float]] = {}  # key -> (price, ts)
 
 import requests
 
@@ -137,19 +140,31 @@ def _decode_aggregate3(hex_result: str) -> list[tuple[bool, bytes]]:
     return results
 
 
-def fetch_llama_prices(keys: list[str]) -> dict[str, float]:
-    """Fetch DeFiLlama coin prices skipping entries with confidence < 0.9."""
+def fetch_llama_prices(keys: list[str], ttl_sec: int = 300) -> dict[str, float]:
+    """Fetch DeFiLlama coin prices with short in-memory TTL cache, skipping confidence < 0.9."""
     if not keys:
         return {}
+    now = time.monotonic()
+    prices: dict[str, float] = {}
+    missing: list[str] = []
+    for k in keys:
+        lk = k.lower()
+        cached = _PRICE_CACHE.get(lk)
+        if cached and (now - cached[1]) < ttl_sec:
+            prices[lk] = cached[0]
+        else:
+            missing.append(k)
+    if not missing:
+        return prices
+
     try:
-        url = DEFILLAMA_COINS_URL.format(coins=",".join(keys))
+        url = DEFILLAMA_COINS_URL.format(coins=",".join(missing))
         resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
         resp.raise_for_status()
         coins = (resp.json() or {}).get("coins") or {}
     except Exception:
-        return {}
+        return prices
 
-    prices: dict[str, float] = {}
     for k, meta in coins.items():
         if not isinstance(meta, dict):
             continue
@@ -157,6 +172,7 @@ def fetch_llama_prices(keys: list[str]) -> dict[str, float]:
         price = meta.get("price")
         if conf >= 0.9 and isinstance(price, (int, float)) and price > 0:
             prices[k.lower()] = float(price)
+            _PRICE_CACHE[k.lower()] = (float(price), now)
     return prices
 
 

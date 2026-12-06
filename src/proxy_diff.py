@@ -7,6 +7,7 @@ from typing import Any
 
 from src.classify import (
     ClassifiedEvent,
+    classify_logs_batched,
     classify_upgrade_log,
     code_keccak,
     collapse_deploy_floods,
@@ -275,6 +276,46 @@ def _check_watched_proxies_and_metamorphic(
     return alerts
 
 
+def _split_logs_by_block_groups(
+    logs: list[dict[str, Any]],
+    blk_start: int,
+    blk_end: int,
+    max_logs: int = 200,
+) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """
+    Partition sorted logs across [blk_start, blk_end] into block-aligned slices
+    of roughly max_logs so dense burst runs checkpoint progress every few seconds
+    without splitting any single block across slices.
+    """
+    if len(logs) <= max_logs:
+        return [(blk_start, blk_end, logs)]
+
+    by_block: dict[int, list[dict[str, Any]]] = {}
+    for lg in logs:
+        blk = int(str(lg.get("blockNumber") or "0x0"), 16)
+        by_block.setdefault(blk, []).append(lg)
+
+    groups: list[tuple[int, int, list[dict[str, Any]]]] = []
+    cur_start = blk_start
+    cur_logs: list[dict[str, Any]] = []
+    last_blk = blk_start - 1
+
+    for blk in sorted(by_block):
+        blk_logs = by_block[blk]
+        if cur_logs and len(cur_logs) + len(blk_logs) > max_logs:
+            groups.append((cur_start, last_blk, cur_logs))
+            cur_start = last_blk + 1
+            cur_logs = []
+        cur_logs.extend(blk_logs)
+        last_blk = blk
+
+    if cur_logs:
+        groups.append((cur_start, blk_end, cur_logs))
+    elif cur_start <= blk_end:
+        groups.append((cur_start, blk_end, []))
+    return groups
+
+
 def scan_all_chains(
     state: dict[str, Any],
     protocols: list[dict[str, Any]] | None = None,
@@ -363,142 +404,181 @@ def scan_all_chains(
                 break
 
             chain_logs_total += len(logs)
+            log_groups = _split_logs_by_block_groups(logs, cursor_blk, sub_end, max_logs=200)
 
-            # Classify logs
-            classified: list[ClassifiedEvent] = []
-            for log in logs:
-                ev = classify_upgrade_log(pool, log)
-                stats["class_counts"][ev.classification] = stats["class_counts"].get(ev.classification, 0) + 1
-                if ev.classification == "UNKNOWN_RETRY":
-                    chain_failed_err = f"Slot read failed at block {ev.block_number}: {ev.error}"
+            for grp_start, grp_end, grp_logs in log_groups:
+                if time.monotonic() >= deadline:
+                    chain_failed_err = f"Run time budget exceeded at block {grp_start}"
                     break
-                classified.append(ev)
+
+                # Classify logs in batches of 40 (using batch_size=20), checking deadline inside
+                classified: list[ClassifiedEvent] = []
+                deadline_hit_at: int | None = None
+                for b_start in range(0, len(grp_logs), 40):
+                    if time.monotonic() >= deadline:
+                        first_unproc_blk = int(str(grp_logs[b_start].get("blockNumber") or "0x0"), 16)
+                        deadline_hit_at = max(grp_start - 1, first_unproc_blk - 1)
+                        break
+                    batch_events = classify_logs_batched(pool, grp_logs[b_start : b_start + 40])
+                    for ev in batch_events:
+                        stats["class_counts"][ev.classification] = stats["class_counts"].get(ev.classification, 0) + 1
+                        if ev.classification == "UNKNOWN_RETRY":
+                            chain_failed_err = f"Slot read failed at block {ev.block_number}: {ev.error}"
+                            break
+                        classified.append(ev)
+                    if chain_failed_err:
+                        break
+
+                if chain_failed_err:
+                    break
+
+                non_deploy, collapses = collapse_deploy_floods(classified)
+                stats["digest_collapses"].extend(collapses)
+
+                for ev in non_deploy:
+                    if time.monotonic() >= deadline:
+                        deadline_hit_at = max(grp_start - 1, ev.block_number - 1)
+                        break
+                    if ev.classification == "REEMIT_SAME":
+                        continue
+                    if ev.dedupe_key in seen_map:
+                        continue
+
+                    # OTHER_EMITTER (non-EIP-1967): only surface/record if USD value >= MIN_TARGET_USD
+                    if ev.classification == "OTHER_EMITTER":
+                        other_seen = state.setdefault("seen_other_emitters", {})
+                        if ev.dedupe_key in other_seen:
+                            continue
+                        other_seen[ev.dedupe_key] = now_ts
+                        val = estimate_usd_value(pool, cid, ev.proxy_address, protocols=protocols)
+                        if val.unpriced or val.usd_value < MIN_TARGET_USD:
+                            continue
+                    else:
+                        val = estimate_usd_value(pool, cid, ev.proxy_address, protocols=protocols)
+
+                    seen_map[ev.dedupe_key] = now_ts
+
+                    # Track watched proxy & 1h metamorphic hash
+                    if ev.classification in {"REAL_UPGRADE", "BEACON_REPOINT", "BEACON_IMPL_UPGRADE"}:
+                        watched[f"{cid}:{ev.proxy_address}"] = {
+                            "chain_id": cid,
+                            "proxy_address": ev.proxy_address,
+                            "impl": ev.new_impl,
+                            "ts": now_ts,
+                        }
+                        try:
+                            chash = code_keccak(pool.get_code(ev.new_impl, ev.block_number))
+                            if chash:
+                                meta_watch[f"{cid}:{ev.new_impl}"] = {
+                                    "chain_id": cid,
+                                    "proxy_address": ev.proxy_address,
+                                    "impl": ev.new_impl,
+                                    "code_hash": chash,
+                                    "ts": now_ts,
+                                    "checked": False,
+                                }
+                        except RpcError:
+                            pass
+
+                    new_res = fetch_verified_sources_detailed(cid, ev.new_impl)
+                    old_files = fetch_verified_sources_detailed(cid, ev.old_impl).files if ev.old_impl else {}
+
+                    if new_res.status != "found":
+                        # Queue for retry (5m..6h up to 72h) and fire SOURCE_PENDING alert if valuable
+                        pending[ev.dedupe_key] = {
+                            "chain_id": cid,
+                            "classification": ev.classification,
+                            "proxy_address": ev.proxy_address,
+                            "old_impl": ev.old_impl,
+                            "new_impl": ev.new_impl,
+                            "block_number": ev.block_number,
+                            "tx_hash": ev.tx_hash,
+                            "first_seen_ts": now_ts,
+                            "last_attempt_ts": now_ts,
+                            "attempts": 0,
+                        }
+                        alert = _build_upgrade_alert(
+                            ev, chain, pool, val, old_files, {}, "", new_res.status, "SOURCE_PENDING"
+                        )
+                        if val.usd_value >= MIN_TARGET_USD or (val.unpriced and UNPRICED_POLICY == "alert"):
+                            enqueue_alert(state, alert)
+                        continue
+
+                    alert = _build_upgrade_alert(
+                        ev,
+                        chain,
+                        pool,
+                        val,
+                        old_files,
+                        new_res.files,
+                        new_res.match_quality,
+                        new_res.provider,
+                        "REAL_UPGRADE",
+                    )
+                    if _passes_value_and_score(val, alert["signal_score"]):
+                        enqueue_alert(state, alert)
+
+                # Enqueue decoded timelock upgrades belonging to this group slice
+                for tl in tl_upgrades:
+                    if not (grp_start <= tl.block_number <= grp_end):
+                        continue
+                    tl_key = f"timelock:{cid}:{tl.op_id or tl.tx_hash}"
+                    if tl_key in seen_map:
+                        continue
+                    seen_map[tl_key] = now_ts
+                    val = estimate_usd_value(pool, cid, tl.proxy_address, protocols=protocols)
+                    if not val.unpriced and val.usd_value < MIN_TARGET_USD:
+                        continue
+                    if val.unpriced and UNPRICED_POLICY != "alert":
+                        continue
+                    cur_impl = tl.extra.get("current_impl", "")
+                    old_files = fetch_verified_sources_detailed(cid, cur_impl).files if cur_impl else {}
+                    new_res = fetch_verified_sources_detailed(cid, tl.new_impl)
+                    score_val = 0
+                    signals: list[str] = []
+                    diff_txt = ""
+                    if new_res.status == "found" and old_files:
+                        diff_rep = compute_normalized_diff(old_files, new_res.files, cur_impl, tl.new_impl)
+                        diff_txt = diff_rep.diff_text
+                        sr = score_upgrade(old_files, new_res.files)
+                        score_val = sr.score
+                        signals = sr.signals
+                    enqueue_alert(
+                        state,
+                        {
+                            "alert_type": "UPGRADE_QUEUED",
+                            "dedupe_key": tl_key,
+                            "chain_id": cid,
+                            "chain_name": chain.name,
+                            "proxy_address": tl.proxy_address,
+                            "timelock_address": tl.timelock_address,
+                            "old_impl": cur_impl or "Unknown",
+                            "new_impl": tl.new_impl,
+                            "delay_sec": tl.delay_sec,
+                            "op_id": tl.op_id,
+                            "signature": tl.signature,
+                            "diff_text": diff_txt,
+                            "signal_score": score_val,
+                            "risk_signals": signals,
+                            "usd_value": val.usd_value,
+                            "value_source": val.value_source,
+                            "top_holdings": val.top_holdings,
+                            "deth_url": chain.deth_url_template.format(address=tl.new_impl),
+                            "explorer_url": chain.explorer_url_template.format(address=tl.proxy_address),
+                        },
+                    )
+
+                # Advance cursor ONLY up to last fully processed block of this group
+                done_block = deadline_hit_at if deadline_hit_at is not None else grp_end
+                if done_block >= grp_start:
+                    record_scanned_range(state, cid, grp_start, done_block)
+                    cursors[str(cid)] = {"last_finalized_scanned": done_block, "updated": now_ts}
+                if deadline_hit_at is not None:
+                    chain_failed_err = f"Run time budget exceeded at block {done_block + 1}"
+                    break
 
             if chain_failed_err:
                 break
-
-            non_deploy, collapses = collapse_deploy_floods(classified)
-            stats["digest_collapses"].extend(collapses)
-
-            for ev in non_deploy:
-                if ev.classification == "REEMIT_SAME":
-                    continue
-                if ev.dedupe_key in seen_map:
-                    continue
-                seen_map[ev.dedupe_key] = now_ts
-
-                # Track watched proxy & 1h metamorphic hash
-                if ev.classification in {"REAL_UPGRADE", "BEACON_REPOINT", "BEACON_IMPL_UPGRADE"}:
-                    watched[f"{cid}:{ev.proxy_address}"] = {
-                        "chain_id": cid,
-                        "proxy_address": ev.proxy_address,
-                        "impl": ev.new_impl,
-                        "ts": now_ts,
-                    }
-                    try:
-                        chash = code_keccak(pool.get_code(ev.new_impl, ev.block_number))
-                        if chash:
-                            meta_watch[f"{cid}:{ev.new_impl}"] = {
-                                "chain_id": cid,
-                                "proxy_address": ev.proxy_address,
-                                "impl": ev.new_impl,
-                                "code_hash": chash,
-                                "ts": now_ts,
-                                "checked": False,
-                            }
-                    except RpcError:
-                        pass
-
-                val = estimate_usd_value(pool, cid, ev.proxy_address, protocols=protocols)
-                new_res = fetch_verified_sources_detailed(cid, ev.new_impl)
-                old_files = fetch_verified_sources_detailed(cid, ev.old_impl).files if ev.old_impl else {}
-
-                if new_res.status != "found":
-                    # Queue for retry (5m..6h up to 72h) and fire SOURCE_PENDING alert if valuable
-                    pending[ev.dedupe_key] = {
-                        "chain_id": cid,
-                        "classification": ev.classification,
-                        "proxy_address": ev.proxy_address,
-                        "old_impl": ev.old_impl,
-                        "new_impl": ev.new_impl,
-                        "block_number": ev.block_number,
-                        "tx_hash": ev.tx_hash,
-                        "first_seen_ts": now_ts,
-                        "last_attempt_ts": now_ts,
-                        "attempts": 0,
-                    }
-                    alert = _build_upgrade_alert(
-                        ev, chain, pool, val, old_files, {}, "", new_res.status, "SOURCE_PENDING"
-                    )
-                    if val.usd_value >= MIN_TARGET_USD or (val.unpriced and UNPRICED_POLICY == "alert"):
-                        enqueue_alert(state, alert)
-                    continue
-
-                alert = _build_upgrade_alert(
-                    ev,
-                    chain,
-                    pool,
-                    val,
-                    old_files,
-                    new_res.files,
-                    new_res.match_quality,
-                    new_res.provider,
-                    "REAL_UPGRADE",
-                )
-                if _passes_value_and_score(val, alert["signal_score"]):
-                    enqueue_alert(state, alert)
-
-            # Enqueue decoded timelock upgrades
-            for tl in tl_upgrades:
-                tl_key = f"timelock:{cid}:{tl.op_id or tl.tx_hash}"
-                if tl_key in seen_map:
-                    continue
-                seen_map[tl_key] = now_ts
-                val = estimate_usd_value(pool, cid, tl.proxy_address, protocols=protocols)
-                if not val.unpriced and val.usd_value < MIN_TARGET_USD:
-                    continue
-                if val.unpriced and UNPRICED_POLICY != "alert":
-                    continue
-                cur_impl = tl.extra.get("current_impl", "")
-                old_files = fetch_verified_sources_detailed(cid, cur_impl).files if cur_impl else {}
-                new_res = fetch_verified_sources_detailed(cid, tl.new_impl)
-                score_val = 0
-                signals: list[str] = []
-                diff_txt = ""
-                if new_res.status == "found" and old_files:
-                    diff_rep = compute_normalized_diff(old_files, new_res.files, cur_impl, tl.new_impl)
-                    diff_txt = diff_rep.diff_text
-                    sr = score_upgrade(old_files, new_res.files)
-                    score_val = sr.score
-                    signals = sr.signals
-                enqueue_alert(
-                    state,
-                    {
-                        "alert_type": "UPGRADE_QUEUED",
-                        "dedupe_key": tl_key,
-                        "chain_id": cid,
-                        "chain_name": chain.name,
-                        "proxy_address": tl.proxy_address,
-                        "timelock_address": tl.timelock_address,
-                        "old_impl": cur_impl or "Unknown",
-                        "new_impl": tl.new_impl,
-                        "delay_sec": tl.delay_sec,
-                        "op_id": tl.op_id,
-                        "signature": tl.signature,
-                        "diff_text": diff_txt,
-                        "signal_score": score_val,
-                        "risk_signals": signals,
-                        "usd_value": val.usd_value,
-                        "value_source": val.value_source,
-                        "top_holdings": val.top_holdings,
-                        "deth_url": chain.deth_url_template.format(address=tl.new_impl),
-                        "explorer_url": chain.explorer_url_template.format(address=tl.proxy_address),
-                    },
-                )
-
-            # Advance cursor ONLY after this sub-window succeeded cleanly
-            record_scanned_range(state, cid, cursor_blk, sub_end)
-            cursors[str(cid)] = {"last_finalized_scanned": sub_end, "updated": now_ts}
             cursor_blk = sub_end + 1
 
         if chain_failed_err:

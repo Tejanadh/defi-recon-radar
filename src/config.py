@@ -83,9 +83,9 @@ SURGE_COOLDOWN_HOURS = 12
 HACKS_LOOKBACK_DAYS = 14
 
 # Cursor & Catch-up Policy
-FIRST_RUN_LOOKBACK_HOURS = int(os.getenv("FIRST_RUN_LOOKBACK_HOURS", "24"))
+FIRST_RUN_LOOKBACK_HOURS = int(os.getenv("FIRST_RUN_LOOKBACK_HOURS", "1"))
 MAX_CATCHUP_HOURS = int(os.getenv("MAX_CATCHUP_HOURS", "72"))
-RUN_TIME_BUDGET_SEC = int(os.getenv("RUN_TIME_BUDGET_SEC", "480"))
+RUN_TIME_BUDGET_SEC = int(os.getenv("RUN_TIME_BUDGET_SEC", "660"))
 MAX_OUTBOX_PER_RUN = int(os.getenv("MAX_OUTBOX_PER_RUN", "15"))
 
 # EIP-1967, Beacon & Timelock Constants (verified by tests/test_constants.py)

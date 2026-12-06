@@ -1,6 +1,6 @@
 """Tests for EIP-1967 / Beacon upgrade classification and clone-flood collapse."""
 
-from src.classify import ClassifiedEvent, classify_upgrade_log, collapse_deploy_floods
+from src.classify import ClassifiedEvent, classify_logs_batched, classify_upgrade_log, collapse_deploy_floods
 from src.config import (
     BEACON_UPGRADED_TOPIC0,
     EIP1967_BEACON_SLOT,
@@ -28,6 +28,19 @@ class _FakePool:
 
     def eth_call(self, to, data, blk):
         return self.calls.get((to.lower(), blk), "0x" + "00" * 32)
+
+    def batch_call(self, calls, batch_size=15):
+        out = []
+        for method, params in calls:
+            if method == "eth_getCode":
+                blk = int(params[1], 16) if isinstance(params[1], str) else int(params[1])
+                out.append(self.get_code(params[0], blk))
+            elif method == "eth_getStorageAt":
+                blk = int(params[2], 16) if isinstance(params[2], str) else int(params[2])
+                out.append(self.get_storage_at(params[0], params[1], blk))
+            else:
+                out.append("0x")
+        return out
 
 
 def _pad(addr):
@@ -68,6 +81,36 @@ def test_real_upgrade_vs_deploy_init_vs_reemit():
     assert classify_upgrade_log(pool, _log(proxy, UPGRADED_TOPIC0, new_i, 26545650)).classification == "REAL_UPGRADE"
     assert classify_upgrade_log(pool, _log("0x" + "99" * 20, UPGRADED_TOPIC0, new_i, 100)).classification == "DEPLOY_INIT"
     assert classify_upgrade_log(pool, _log("0x" + "88" * 20, UPGRADED_TOPIC0, new_i, 100)).classification == "REEMIT_SAME"
+
+    # Same-block double upgrade: logged_addr is intermediate, final new_slot != old_slot
+    inter_i = "0x" + "77" * 20
+    ev_double = classify_upgrade_log(pool, _log(proxy, UPGRADED_TOPIC0, inter_i, 26545650))
+    assert ev_double.classification == "REAL_UPGRADE"
+    assert ev_double.evidence.get("same_block_intermediate") is True
+
+
+def test_classify_logs_batched_deploy_init_and_upgrade():
+    proxy = "0xf30961bd6db121029e62aecf6888317a1d19035a"
+    fresh_proxy = "0x" + "99" * 20
+    old_i = "0xa6a6afa400000000000000000000000000000001"
+    new_i = "0xaaf1635800000000000000000000000000000002"
+
+    pool = _FakePool(
+        10,
+        storage={
+            (proxy, EIP1967_IMPL_SLOT, 199): _pad(old_i),
+            (proxy, EIP1967_IMPL_SLOT, 200): _pad(new_i),
+        },
+        code={(fresh_proxy, 99): "0x"},
+    )
+    events = classify_logs_batched(
+        pool,
+        [
+            _log(fresh_proxy, UPGRADED_TOPIC0, new_i, 100, idx=0),
+            _log(proxy, UPGRADED_TOPIC0, new_i, 200, idx=1),
+        ],
+    )
+    assert [e.classification for e in events] == ["DEPLOY_INIT", "REAL_UPGRADE"]
 
 
 def test_rpc_error_maps_to_unknown_retry_never_deploy():

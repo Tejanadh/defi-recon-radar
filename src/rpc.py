@@ -92,6 +92,8 @@ class RpcPool:
             url: max(10, int(c)) for url, c in zip(self.urls, base_chunks)
         }
         self.degraded_notes: list[str] = []
+        self.no_archive_urls: set[str] = set()
+        self.batch_caps: dict[str, int] = {}
 
     def _single_rpc_call(self, url: str, method: str, params: list[Any]) -> Any:
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
@@ -155,6 +157,118 @@ class RpcPool:
         res = self.call("eth_call", [{"to": to, "data": data}, tag])
         return str(res or "0x")
 
+    def batch_call(
+        self,
+        calls: list[tuple[str, list[Any]]],
+        batch_size: int = 15,
+    ) -> list[Any]:
+        """
+        Execute JSON-RPC calls in batched HTTP requests with automatic batch-size halving
+        and failover across endpoints on errors/timeouts.
+        """
+        if not calls:
+            return []
+
+        results: list[Any] = [None] * len(calls)
+        pos = 0
+        cur_batch = max(1, batch_size)
+
+        while pos < len(calls):
+            cur_batch = max(1, batch_size)
+            chunk_ok = False
+            last_err = ""
+
+            ordered_urls = [u for u in self.urls if u not in self.no_archive_urls] + [
+                u for u in self.urls if u in self.no_archive_urls
+            ]
+            # Prefer non-demoted endpoints with highest batch capacity first
+            ordered_urls.sort(
+                key=lambda u: (1 if u in self.no_archive_urls else 0, -self.batch_caps.get(u, batch_size))
+            )
+
+            for url in ordered_urls:
+                eff_size = min(cur_batch, self.batch_caps.get(url, cur_batch))
+                if eff_size < cur_batch:
+                    cur_batch = eff_size
+                chunk = calls[pos : pos + cur_batch]
+                payload = [
+                    {"jsonrpc": "2.0", "id": idx, "method": method, "params": params}
+                    for idx, (method, params) in enumerate(chunk)
+                ]
+                attempts_limit = self.max_attempts
+                for attempt in range(attempts_limit):
+                    try:
+                        resp = requests.post(url, json=payload, headers=HTTP_HEADERS, timeout=self.timeout)
+                        if resp.status_code == 429:
+                            retry_after = float(resp.headers.get("Retry-After") or 2.0)
+                            if attempt == 0:
+                                time.sleep(min(retry_after, 2.5))
+                                continue
+                            # Move rate-limited endpoint behind healthier alternatives for this run
+                            if url in self.urls and len(self.urls) > 1:
+                                self.urls.remove(url)
+                                self.urls.append(url)
+                            raise RpcError(f"HTTP 429 from {url}")
+                        if resp.status_code >= 500:
+                            raise RpcError(f"HTTP {resp.status_code} from {url}")
+                        if resp.status_code in {400, 413}:
+                            if cur_batch > 5:
+                                cur_batch = max(1, cur_batch // 2)
+                                self.batch_caps[url] = cur_batch
+                                raise RpcError(f"Batch too large HTTP {resp.status_code}, halving to {cur_batch}")
+                            exc = RpcError(f"Batch unsupported HTTP {resp.status_code} from {url}")
+                            exc.rpc_code = -32600
+                            raise exc
+                        if resp.status_code >= 400:
+                            raise RpcError(f"HTTP {resp.status_code} from {url}")
+                        data = resp.json()
+                        if isinstance(data, dict) and data.get("error"):
+                            msg = str((data["error"] or {}).get("message") or data["error"])
+                            if "batch" in msg.lower() and cur_batch > 1:
+                                cur_batch = max(1, cur_batch // 2)
+                                self.batch_caps[url] = cur_batch
+                            raise RpcError(f"Batch rejected by {url}: {msg}")
+                        if not isinstance(data, list) or len(data) != len(chunk):
+                            raise RpcError(f"Unexpected batch response from {url}")
+                        by_id = {item.get("id"): item for item in data if isinstance(item, dict)}
+                        for idx in range(len(chunk)):
+                            item = by_id.get(idx)
+                            if not item:
+                                raise RpcError(f"Missing batch item {idx} from {url}")
+                            if "error" in item and item["error"]:
+                                err = item["error"]
+                                code = err.get("code") if isinstance(err, dict) else None
+                                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                                exc = RpcError(f"Batch RPC error (code={code}): {msg}")
+                                exc.rpc_code = code  # type: ignore[attr-defined]
+                                raise exc
+                            results[pos + idx] = item.get("result")
+                        chunk_ok = True
+                        break
+                    except (requests.RequestException, ValueError, RpcError) as exc:
+                        last_err = f"{url}: {exc}"
+                        if cur_batch < len(chunk):
+                            break
+                        code = getattr(exc, "rpc_code", None)
+                        if code == -32000 and "historical" in str(exc).lower():
+                            self.no_archive_urls.add(url)
+                            break
+                        if code in FAILOVER_RPC_CODES:
+                            break
+                        if attempt < self.max_attempts - 1:
+                            time.sleep((0.4 * (2**attempt)) + random.uniform(0.0, 0.2))
+                if chunk_ok or cur_batch < len(chunk):
+                    break
+
+            if cur_batch < len(chunk) and not chunk_ok:
+                continue
+            if not chunk_ok:
+                raise RpcError(f"Batch RPC failed on chain {self.chain_id}: {last_err}")
+            pos += len(chunk)
+            time.sleep(0.05)
+
+        return results
+
     def get_logs_chunk(
         self,
         from_block: int,
@@ -210,7 +324,7 @@ class RpcPool:
                             filter_obj["toBlock"] = hex(end)
                             continue
                         errors.append(f"{url}: {exc}")
-                        if code in FAILOVER_RPC_CODES:
+                        if code in FAILOVER_RPC_CODES or (code == -32000 and "historical" in str(exc).lower()):
                             break
                         if attempt < self.max_attempts - 1:
                             time.sleep((0.4 * (2**attempt)) + random.uniform(0.0, 0.2))
