@@ -1,0 +1,16 @@
+{
+  "protocols": [
+    {
+      "name": "JustLend V1",
+      "slug": "justlend",
+      "chain": "Tron",
+      "core": "Unitroller",
+      "address": "TGjYzgCyPobsNS9n6WcbdLVR9dH7mWqFx7",
+      "implementation": "TETm1bMHUm9135d5NmUgfkvqZQ4bk6DgWs",
+      "unchanged_since": "2023-06-01",
+      "unchanged_since_is_seed_assumption": true,
+      "blue_chip": false,
+      "notes": "Compound V2 fork. V1 entrypoint is the Unitroller. A new implementation hash on a later daily pass clears the stale mark."
+    }
+  ]
+}

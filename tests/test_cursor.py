@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+from src.config import EVM_CHAINS
 from src.health import find_gaps
 from src.outbox import enqueue_alert, flush_outbox
 from src.proxy_diff import scan_all_chains
@@ -54,3 +55,46 @@ def test_delayed_catchup_mid_failure_reorg_and_outbox():
     assert delivered == 0 and rem == 1
     delivered2, rem2 = flush_outbox(state, lambda _x: True)
     assert delivered2 == 1 and rem2 == 0
+
+
+def test_oversized_base_gap_scans_a_chunk_and_other_chains_continue():
+    stuck = 67083359
+    base_head = stuck + 2_000_000
+    eth_head = 20_000_100
+    state = {
+        "cursors": {"8453": {"last_finalized_scanned": stuck, "updated": 0}},
+        "scanned_ranges": {"8453": [[1, stuck]]},
+        "seen_upgrades_map": {},
+        "pending_sources": {},
+        "watched_proxies": {},
+        "metamorphic_watchlist": {},
+        "timelock_ops": {},
+        "outbox": [],
+    }
+    seen: list[tuple[int, int, int]] = []
+
+    def fake_head(self):
+        return base_head if self.chain_id == 8453 else eth_head
+
+    def fake_logs(pool, start, end):
+        seen.append((pool.chain_id, start, end))
+        return []
+
+    chains = {8453: EVM_CHAINS[8453], 1: EVM_CHAINS[1]}
+    with (
+        patch("src.proxy_diff.EVM_CHAINS", chains),
+        patch("src.rpc.RpcPool.block_number", fake_head),
+        patch("src.proxy_diff.fetch_upgrade_logs", side_effect=fake_logs),
+        patch("src.proxy_diff.scan_timelock_range", return_value=([], 0)),
+    ):
+        results, _ = scan_all_chains(state, now=300)
+
+    by_id = {r.chain_id: r for r in results}
+    assert by_id[8453].ok is True
+    assert by_id[1].ok is True
+    assert "remaining gap" in by_id[8453].error
+    base_cursor = state["cursors"]["8453"]["last_finalized_scanned"]
+    assert stuck < base_cursor < base_head - 1000
+    assert base_cursor != base_head - EVM_CHAINS[8453].confirmations
+    assert any(cid == 1 for cid, _, _ in seen)
+    assert all(end - start < 10_000 for cid, start, end in seen if cid == 8453)

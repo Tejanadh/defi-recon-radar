@@ -1,0 +1,15 @@
+[package]
+name = "radar-filters"
+version = "0.1.0"
+edition = "2021"
+description = "Review-hint pattern filters for verified Solidity and EVM bytecode"
+
+[[bin]]
+name = "radar-filters"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha3 = "0.10"

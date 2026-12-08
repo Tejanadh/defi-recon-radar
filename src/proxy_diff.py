@@ -26,6 +26,8 @@ from src.config import (
 )
 from src.diffing import compute_normalized_diff, diff_bytecode, score_upgrade
 from src.filters import pack_custom_sources_first
+from src.patterns import apply_pattern_filters
+from src.priority import assess_priority
 from src.health import record_scanned_range
 from src.outbox import enqueue_alert
 from src.rpc import RpcError, RpcPool, ScanResult, fetch_upgrade_logs
@@ -100,7 +102,25 @@ def _build_upgrade_alert(
         except RpcError:
             pass
 
-    return {
+    pattern_hits, suppress_upgrade, extra_score = apply_pattern_filters(
+        old_files,
+        new_files,
+        old_bytecode=str(bytecode_delta.get("old_code") or ""),
+        new_bytecode=str(bytecode_delta.get("new_code") or ""),
+        old_impl=ev.old_impl or "",
+        new_impl=ev.new_impl or "",
+    )
+    if extra_score:
+        score = max(score, extra_score)
+    elif suppress_upgrade:
+        signals = [s for s in signals if not s.startswith("New unguarded")]
+        if not signals:
+            score = 0
+    for hit in pattern_hits:
+        if hit.get("forces_alert") or hit.get("pattern") == "implementation_change":
+            signals.append(f"review hint: {hit.get('pattern')}: {hit.get('detail')}")
+
+    alert = {
         "alert_type": status_label,
         "dedupe_key": f"{ev.dedupe_key}:{status_label}",
         "classification": ev.classification,
@@ -133,7 +153,12 @@ def _build_upgrade_alert(
         "protocol_name": val.protocol_name,
         "audits": val.audits,
         "audit_links": val.audit_links,
+        "pattern_hits": pattern_hits,
+        "freshness": "fresh" if extra_score else "unknown",
+        "source_verified": bool(new_files),
     }
+    alert["priority"] = assess_priority(alert)
+    return alert
 
 
 def _process_pending_sources(
@@ -366,34 +391,37 @@ def scan_all_chains(
             from_block = max(0, finalized_head - lookback_blocks)
 
         max_catchup_blocks = int((MAX_CATCHUP_HOURS * 3600) / chain.block_time_sec)
-        if finalized_head - from_block > max_catchup_blocks:
-            results.append(
-                ScanResult(
-                    cid,
-                    from_block,
-                    finalized_head,
-                    ok=False,
-                    error=f"Catch-up gap ({finalized_head - from_block} blocks) exceeds MAX_CATCHUP_HOURS={MAX_CATCHUP_HOURS}",
-                )
+        # One chunk. A chain that is further behind keeps its checkpoint and
+        # does not fail the run or skip ahead to the head.
+        step_blocks = max(pool.max_chunks.get(pool.urls[0], 1000) * 3, 2000)
+        scan_end = finalized_head
+        catchup_note = ""
+        gap = finalized_head - from_block
+        if gap > max_catchup_blocks:
+            scan_end = min(finalized_head, from_block + step_blocks - 1)
+            remaining = finalized_head - scan_end
+            catchup_note = (
+                f"Catch-up gap ({gap} blocks) exceeds MAX_CATCHUP_HOURS={MAX_CATCHUP_HOURS}; "
+                f"scanned bounded chunk through {scan_end}, remaining gap {remaining} blocks, "
+                f"checkpoint not moved to head"
             )
-            continue
+            print(f"[proxy_diff] chain {cid}: {catchup_note}")
 
-        if from_block > finalized_head:
-            results.append(ScanResult(cid, from_block, finalized_head, ok=True, logs_count=0))
+        if from_block > scan_end:
+            results.append(ScanResult(cid, from_block, scan_end, ok=True, logs_count=0, error=catchup_note))
             continue
 
         # Process in manageable sub-windows so partial progress is always persisted
-        step_blocks = max(pool.max_chunks.get(pool.urls[0], 1000) * 3, 2000)
         cursor_blk = from_block
         chain_logs_total = 0
         chain_failed_err = ""
 
-        while cursor_blk <= finalized_head:
+        while cursor_blk <= scan_end:
             if time.monotonic() >= deadline:
                 chain_failed_err = f"Run time budget exceeded at block {cursor_blk}"
                 break
 
-            sub_end = min(cursor_blk + step_blocks - 1, finalized_head)
+            sub_end = min(cursor_blk + step_blocks - 1, scan_end)
             try:
                 logs = fetch_upgrade_logs(pool, cursor_blk, sub_end)
                 tl_upgrades, tl_count = scan_timelock_range(pool, cursor_blk, sub_end, state)
@@ -582,13 +610,16 @@ def scan_all_chains(
             cursor_blk = sub_end + 1
 
         if chain_failed_err:
+            err = chain_failed_err
+            if catchup_note:
+                err = f"{chain_failed_err}; {catchup_note}"
             results.append(
                 ScanResult(
                     cid,
                     from_block,
-                    finalized_head,
+                    scan_end,
                     ok=False,
-                    error=chain_failed_err,
+                    error=err,
                     logs_count=chain_logs_total,
                     degraded_notes=pool.degraded_notes,
                 )
@@ -598,8 +629,9 @@ def scan_all_chains(
                 ScanResult(
                     cid,
                     from_block,
-                    finalized_head,
+                    scan_end,
                     ok=True,
+                    error=catchup_note,
                     logs_count=chain_logs_total,
                     degraded_notes=pool.degraded_notes,
                 )

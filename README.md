@@ -39,6 +39,21 @@ Key env-overridable thresholds (`src/config.py`):
 - `SURGE_1D_PCT` (`35`), `SURGE_1H_PCT` (`15`)
 - `FIRST_RUN_LOOKBACK_HOURS` (`24`), `MAX_CATCHUP_HOURS` (`72`)
 
+## Fast path
+
+The 30-minute GitHub Actions job stays the Python daily scan (proxy diffs, timelocks, the checkpointed 4-chain run). Two modules sit next to it:
+
+- `watcher/` (Go) subscribes to BSC new heads, reads receipts, and sends Telegram review hints. `go run . run` from `watcher/`. A second HTTP and websocket URL is the fallback (`RPC_URLS_56`, `BSC_WSS_URLS`, or the public defaults).
+- `filters/` (Rust) is `radar-filters`. It reads one JSON request on stdin and writes review hints. Build with `cargo build --release` in `filters/`. Python calls it when the binary is present (`RADAR_FILTERS_BIN`).
+
+```bash
+cd filters && cargo build --release
+cd ../watcher && go test ./...
+cd .. && PYTHONPATH=. pytest -q
+```
+
+Hits are review hints, not findings. The watcher does not send transactions.
+
 ## Running Tests & Backtest
 
 ```bash

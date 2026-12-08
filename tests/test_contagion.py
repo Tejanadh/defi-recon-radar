@@ -2,7 +2,8 @@
 
 from unittest.mock import patch
 
-from src.hacks import fetch_recent_hacks, is_contagion_alert_eligible
+from src.hacks import annotate_fork_context, fetch_recent_hacks, is_contagion_alert_eligible
+from src.telegram import send_hack_alert
 from src.state import DEFAULT_STATE
 
 
@@ -30,9 +31,19 @@ def test_contagion_filter_rules():
     assert not is_contagion_alert_eligible(
         {"name": "KeysLost", "chains": ["Ethereum"], "amount_usd": 0.0, "classification": "Key Compromise", "technique": "Private Key Compromised"}
     )
-    # Keeps Undisclosed code exploit on EVM/Solana + handles BNB/BSC alias case-insensitively
-    assert is_contagion_alert_eligible(
+    # Known loss only, and it has to be over $100k. Undisclosed is dropped.
+    assert not is_contagion_alert_eligible(
         {"name": "UndiscCode", "chains": ["bnb chain"], "amount_usd": 0.0, "classification": "Protocol Logic", "technique": "Unknown"}
+    )
+    assert not is_contagion_alert_eligible(
+        {"name": "Exact", "chains": ["Ethereum"], "amount_usd": 100_000, "classification": "Protocol Logic", "technique": "Logic"}
+    )
+    assert is_contagion_alert_eligible(
+        {"name": "Over", "chains": ["bnb chain"], "amount_usd": 100_001, "classification": "Protocol Logic", "technique": "Logic"}
+    )
+    # Tron is not Solana and not EVM.
+    assert not is_contagion_alert_eligible(
+        {"name": "TronOnly", "chains": ["Tron"], "amount_usd": 5_000_000, "classification": "Protocol Logic", "technique": "Logic"}
     )
 
 
@@ -63,3 +74,22 @@ def test_contagion_sample_alerts_and_dedupe():
 
     assert [h["name"] for h in new1] == ["ApeChain Bridge", "Bullpen"]
     assert new2 == []
+
+
+def test_contagion_alert_includes_fork_context(monkeypatch):
+    captured = []
+    monkeypatch.setattr("src.telegram.send_message", lambda text: captured.append(text) or True)
+    hack = {
+        "name": "Bullpen",
+        "date": 1_765_000_000,
+        "chains": ["Solana"],
+        "amount_usd": 2_570_000,
+        "classification": "Protocol Logic",
+        "technique": "Unknown",
+    }
+    annotate_fork_context([hack], [{"name": "Bullpen", "forkedFrom": ["Jupiter"]}])
+    assert hack["fork_context"] == "Jupiter"
+    assert send_hack_alert(hack) is True
+    assert "Fork:" in captured[0]
+    assert "Jupiter" in captured[0]
+    assert "Review hint" in captured[0]

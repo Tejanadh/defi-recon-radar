@@ -27,6 +27,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "degraded_alert_ts": {},
     "last_success_ts": 0,
     "last_digest_ts": 0,
+    "last_stale_scan_ts": 0,
+    "code_hashes": {},
+    "stale_marked": {},
 }
 
 
@@ -80,6 +83,8 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
         ("watched_proxies", 2000),
         ("timelock_ops", 2000),
         ("metamorphic_watchlist", 1000),
+        ("code_hashes", 5000),
+        ("stale_marked", 2000),
     ):
         d = state.get(dict_key)
         if isinstance(d, dict):

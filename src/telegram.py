@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -59,6 +60,35 @@ def _format_value_block(item: dict[str, Any]) -> str:
         audits = item.get("audits") or "Unknown"
         parts.append(f"<b>Protocol:</b> {_esc(item['protocol_name'])} | <b>Audits:</b> {_esc(audits)}")
     return "\n".join(parts)
+
+
+def _format_priority_block(item: dict[str, Any]) -> str:
+    priority = item.get("priority") or {}
+    if not priority:
+        return ""
+    audits = priority.get("audit_links") or item.get("audit_links") or []
+    audit_txt = ", ".join(str(a) for a in audits[:3]) if audits else "none listed"
+    verified = "yes" if priority.get("verified") else "no"
+    return (
+        f"<b>Priority:</b> {_esc(priority.get('rank'))} | "
+        f"TVL/value <code>{_fmt_usd(float(priority.get('tvl') or 0))}</code> | "
+        f"freshness <i>{_esc(priority.get('freshness') or 'unknown')}</i> | "
+        f"verified {verified}\n"
+        f"<b>Audits:</b> {_esc(audit_txt)}\n"
+        f"<b>Report path:</b> {_esc(priority.get('report_path') or 'none in public record')}"
+    )
+
+
+def _format_pattern_block(item: dict[str, Any]) -> str:
+    hits = item.get("pattern_hits") or []
+    if not hits:
+        return ""
+    lines = ["<b>Pattern (review hint, not a finding):</b>"]
+    for hit in hits[:6]:
+        access = hit.get("access_check") or ""
+        extra = f" [access {access}]" if access else ""
+        lines.append(f"  • {_esc(hit.get('pattern'))}: {_esc(hit.get('detail'))}{_esc(extra)}")
+    return "\n".join(lines)
 
 
 def _format_signals_block(signal_score: int, risk_signals: list[str]) -> str:
@@ -135,6 +165,12 @@ def format_alert_message(item: dict[str, Any], ai_report: dict[str, Any] | None 
         ]
         if item.get("risk_signals"):
             lines.append(_format_signals_block(item.get("signal_score", 0), item["risk_signals"]))
+        pattern_block = _format_pattern_block(item)
+        if pattern_block:
+            lines.append(pattern_block)
+        priority_block = _format_priority_block(item)
+        if priority_block:
+            lines.append(priority_block)
         if item.get("diff_text"):
             lines.append(f"<pre>{_esc(_clip_diff(item['diff_text']))}</pre>")
         return "\n".join(lines)
@@ -180,6 +216,13 @@ def format_alert_message(item: dict[str, Any], ai_report: dict[str, Any] | None 
     ]
     if item.get("risk_signals"):
         lines.append(_format_signals_block(item.get("signal_score", 0), item["risk_signals"]))
+    pattern_block = _format_pattern_block(item)
+    if pattern_block:
+        lines.append(pattern_block)
+    priority_block = _format_priority_block(item)
+    if priority_block:
+        lines.append(priority_block)
+    lines.append("<b>Review hint, not a finding.</b>")
     if item.get("diff_text"):
         lines.append(f"<b>Diff:</b> <code>+{item.get('added_lines', 0)} / -{item.get('removed_lines', 0)} lines</code>")
         lines.append(f"<pre>{_esc(_clip_diff(item['diff_text']))}</pre>")
@@ -217,8 +260,9 @@ def send_protocol_alert(alert: dict[str, Any], ai_report: dict[str, Any] | None 
         lines.append(f"<b>TVL:</b> <code>{tvl_str}</code> (1h: {c1h_s}, 1d: {c1d_s})")
 
     twitter = alert.get("twitter") or ""
-    if twitter:
-        lines.append(f"<b>Founder X:</b> <a href=\"https://x.com/{_esc_attr(twitter)}\">@{_esc(twitter)}</a>")
+    # DeFiLlama `twitter` is the project account, not a founder.
+    if twitter and re.fullmatch(r"[A-Za-z0-9_]{1,15}", twitter):
+        lines.append(f"<b>X:</b> <a href=\"https://x.com/{_esc_attr(twitter)}\">@{_esc(twitter)}</a>")
     links = [f"<a href=\"{_esc_attr(alert['llama_url'])}\">DeFiLlama</a>"]
     if alert.get("url"):
         links.append(f"<a href=\"{_esc_attr(alert['url'])}\">Website</a>")
@@ -231,6 +275,27 @@ def send_protocol_alert(alert: dict[str, Any], ai_report: dict[str, Any] | None 
     return send_message("\n".join(lines))
 
 
+def send_stale_digest(items: list[dict[str, Any]]) -> bool:
+    """One daily message listing protocols whose core code has gone stale."""
+    if not items:
+        return False
+    lines = [
+        "🕰️ <b>STALE HIGH-TVL REVIEW HINT</b>",
+        "Core implementation code hash unchanged for 9 months or more, TVL still meaningful.",
+        "<b>Review hint, not a finding.</b>",
+    ]
+    for item in items[:12]:
+        lines.append(
+            f"• {_esc(item.get('name'))} ({_esc(item.get('chain'))}) "
+            f"TVL <code>{_fmt_usd(float(item.get('tvl') or 0))}</code> "
+            f"since {_esc(item.get('unchanged_since') or 'unknown')} "
+            f"core <code>{_esc(item.get('core') or item.get('address') or '')}</code>"
+        )
+        if item.get("note"):
+            lines.append(f"  {_esc(item['note'])}")
+    return send_message("\n".join(lines))
+
+
 def send_hack_alert(hack: dict[str, Any]) -> bool:
     dt = datetime.fromtimestamp(hack["date"], tz=timezone.utc).strftime("%Y-%m-%d")
     chains = ", ".join(hack.get("chains") or []) or "Unknown"
@@ -240,7 +305,15 @@ def send_hack_alert(hack: dict[str, Any]) -> bool:
         f"<b>Target:</b> {_esc(hack['name'])} ({dt})",
         f"<b>Chain(s):</b> {_esc(chains)} | <b>Loss:</b> <code>{amt}</code>",
         f"<b>Vector:</b> {_esc(hack['classification'])} — {_esc(hack['technique'])}",
+        f"<b>Fork:</b> {_esc(hack.get('fork_context') or 'none listed')}",
+        "<b>Review hint, not a finding.</b>",
     ]
+    priority = hack.get("priority") or {}
+    if priority:
+        lines.append(
+            f"<b>Priority:</b> {_esc(priority.get('rank'))} | "
+            f"report path: {_esc(priority.get('report_path') or 'none in public record')}"
+        )
     if hack.get("source_url"):
         lines.append(f"<b>Post-Mortem:</b> <a href=\"{_esc_attr(hack['source_url'])}\">Source</a>")
     return send_message("\n".join(lines))

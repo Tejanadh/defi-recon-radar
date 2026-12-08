@@ -45,6 +45,8 @@ def _normalize_twitter(raw_twitter: Any) -> str:
     handle = raw_twitter.strip()
     handle = re.sub(r"^https?://(www\.)?(twitter\.com|x\.com)/", "", handle, flags=re.IGNORECASE)
     handle = handle.strip("/@").split("?")[0].split("/")[0]
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle or ""):
+        return ""
     return handle
 
 

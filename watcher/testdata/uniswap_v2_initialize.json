@@ -1,0 +1,6 @@
+{
+  "contract_name": "UniswapV2Pair",
+  "new_source": {
+    "UniswapV2Pair.sol": "contract UniswapV2Pair {\n    address public factory;\n    address public token0;\n    function initialize(address _token0, address _token1) external {\n        require(msg.sender == factory, 'UniswapV2: FORBIDDEN');\n        token0 = _token0;\n    }\n}\n"
+  }
+}

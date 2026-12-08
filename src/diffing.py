@@ -452,13 +452,14 @@ def score_upgrade(old_files: dict[str, str], new_files: dict[str, str]) -> Score
         score += 1
         signals.append("unchecked{} arithmetic on amount/shares/value (+1)")
 
-    return ScoreResult(
+    result = ScoreResult(
         score=score,
         signals=signals,
         matched_added_lines=matched_lines[:40],
         removed_guard_lines=removed_guards[:10],
         pragma_changed=diff.pragma_changed,
     )
+    return suppress_preexisting_functions(old_files, result)
 
 
 _HEADER_GUARD_RE = re.compile(
@@ -522,14 +523,65 @@ _UNISWAP_V2_FACTORY_SELECTORS = {
 }
 
 
+# Author-signature gates (CADC cancelAuthorization) are caller checks even though
+# they compare a recovered signer, not msg.sender.
+_AUTHOR_SIG_RE = re.compile(r"\b(?:ecrecover|_?recover)\s*\(", flags=re.IGNORECASE)
+_AUTHOR_EQ_RE = re.compile(
+    r"==\s*(?:author|signer|owner)\b|\b(?:author|signer)\s*==",
+    flags=re.IGNORECASE,
+)
+_FACTORY_EQ_RE = re.compile(
+    r"\bmsg\.sender\s*==\s*factory\b|\bfactory\s*==\s*msg\.sender\b",
+)
+_NEW_FN_SIGNAL_RE = re.compile(
+    r"New unguarded external/public function ([A-Za-z_][A-Za-z0-9_]*)\(\)"
+)
+_FN_DECL_RE = re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _has_author_signature(body: str) -> bool:
+    return bool(_AUTHOR_SIG_RE.search(body) and _AUTHOR_EQ_RE.search(body))
+
+
 def _body_has_access_or_init_guard(body: str) -> bool:
     return bool(
         _MSG_SENDER_REQUIRE_RE.search(body)
         or _MSG_SENDER_IF_REVERT_RE.search(body)
         or _INITIALIZED_REQUIRE_RE.search(body)
         or _INITIALIZED_IF_REVERT_RE.search(body)
+        or _FACTORY_EQ_RE.search(body)
+        or _has_author_signature(body)
         or re.search(r"\b(?:_checkOwner|_checkRole)\s*\(", body)
     )
+
+
+def function_names(files: dict[str, str]) -> set[str]:
+    names: set[str] = set()
+    for src in files.values():
+        names.update(_FN_DECL_RE.findall(strip_comments(src)))
+    return names
+
+
+def suppress_preexisting_functions(old_files: dict[str, str], result: ScoreResult) -> ScoreResult:
+    """Drop 'new function' hits whose name already existed on the old implementation.
+
+    A rename or deprecation (the CADC beacon case) re-prints cancelAuthorization()
+    in the diff. That function is not new, and it still requires the author signature.
+    """
+    if not old_files:
+        return result
+    old_names = function_names(old_files)
+    kept: list[str] = []
+    score = result.score
+    for sig in result.signals:
+        match = _NEW_FN_SIGNAL_RE.search(sig)
+        if match and match.group(1) in old_names:
+            score = max(0, score - 4)
+            continue
+        kept.append(sig)
+    result.score = score
+    result.signals = kept
+    return result
 
 
 def _has_unguarded_initialize(code: str) -> bool:

@@ -27,15 +27,23 @@ from src.config import (
 )
 from src.diffing import score_whole_source
 from src.fresh_verified import scan_fresh_verified
-from src.hacks import fetch_recent_hacks, format_hacks_context
+from src.hacks import annotate_fork_context, fetch_recent_hacks, format_hacks_context
 from src.health import should_send_degraded
 from src.outbox import enqueue_alert, flush_outbox
 from src.proxy_diff import combine_solidity_sources, scan_all_chains
+from src.priority import assess_priority, sort_key
 from src.radar import fetch_protocols_list, scan_protocols
+from src.stale import scan_stale
 from src.rpc import RpcError, RpcPool
 from src.sources import fetch_verified_sources_detailed
 from src.state import load_state, save_state
-from src.telegram import format_alert_message, send_hack_alert, send_message, send_protocol_alert
+from src.telegram import (
+    format_alert_message,
+    send_hack_alert,
+    send_message,
+    send_protocol_alert,
+    send_stale_digest,
+)
 
 
 def run_connectivity_test() -> int:
@@ -65,7 +73,13 @@ def run_pipeline(dry_run: bool = False, no_network_writes: bool = False) -> int:
         print(f"[main] Dry-run no-network-writes completed in {time.monotonic() - t0:.2f}s")
         return 0
 
-    # 1. Recent Exploit Contagion Feed
+    # 1. DeFiLlama /protocols first so contagion alerts can carry fork context.
+    protocols: list[dict[str, Any]] = []
+    try:
+        protocols = fetch_protocols_list()
+    except Exception as exc:
+        print(f"[main] Warning: DeFiLlama /protocols failed: {exc}")
+
     new_hacks: list[dict[str, Any]] = []
     recent_hacks: list[dict[str, Any]] = []
     try:
@@ -73,18 +87,19 @@ def run_pipeline(dry_run: bool = False, no_network_writes: bool = False) -> int:
     except Exception as exc:
         print(f"[main] Warning: DeFiLlama /hacks failed: {exc}")
 
+    annotate_fork_context(new_hacks, protocols)
+    annotate_fork_context(recent_hacks, protocols)
+    for hack in new_hacks:
+        hack["usd_value"] = hack.get("amount_usd") or 0
+        hack["freshness"] = "fresh"
+        hack["priority"] = assess_priority(hack)
+    new_hacks.sort(key=sort_key, reverse=True)
+
     if not no_network_writes:
         for hack in new_hacks:
             send_hack_alert(hack)
 
     hacks_context = format_hacks_context(recent_hacks)
-
-    # 2. DeFiLlama /protocols (shared between radar & USD value filter)
-    protocols: list[dict[str, Any]] = []
-    try:
-        protocols = fetch_protocols_list()
-    except Exception as exc:
-        print(f"[main] Warning: DeFiLlama /protocols failed: {exc}")
 
     protocol_alerts = scan_protocols(state, now=now_ts, protocols=protocols) if protocols else []
     for alert in protocol_alerts:
@@ -118,6 +133,19 @@ def run_pipeline(dry_run: bool = False, no_network_writes: bool = False) -> int:
     fresh_verified = scan_fresh_verified(state)
     for item in fresh_verified:
         enqueue_alert(state, item)
+
+    # 4b. Daily stale pass (Tron, Ethereum, BSC). Not the hot path.
+    last_stale = int(state.get("last_stale_scan_ts") or 0)
+    if protocols and now_ts - last_stale >= 86400:
+        stale_hints = scan_stale(protocols, state, now_ts)
+        for hint in stale_hints:
+            hint["priority"] = assess_priority(hint)
+        stale_hints.sort(key=sort_key, reverse=True)
+        state["last_stale_scan_ts"] = now_ts
+        if stale_hints and not no_network_writes:
+            send_stale_digest(stale_hints)
+
+    state.setdefault("outbox", []).sort(key=sort_key, reverse=True)
 
     # 5. Flush Outbox (send to Telegram only after all scans; keep undelivered)
     def _deliver(item: dict[str, Any]) -> bool:

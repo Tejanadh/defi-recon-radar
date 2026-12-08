@@ -45,9 +45,9 @@ def _chain_matches_contagion(chain_name: str, allowed_chains: set[str]) -> bool:
 def is_contagion_alert_eligible(hack: dict[str, Any]) -> bool:
     """
     Return True only if an exploit passes contagion chain, vector, and loss filters:
-    - At least one chain matches CONTAGION_CHAINS (case-insensitive, BSC/Binance/BNB aliases)
+    - At least one chain is Solana or an EVM chain in CONTAGION_CHAINS
     - Vector is not Key Compromise or Frontend & Infrastructure (non-code exploits)
-    - Known loss >= CONTAGION_MIN_LOSS_USD (or Undisclosed when chain & vector pass)
+    - Known loss is strictly over CONTAGION_MIN_LOSS_USD (default $100k). Undisclosed is dropped.
     """
     chains = hack.get("chains") or []
     if isinstance(chains, str):
@@ -72,11 +72,10 @@ def is_contagion_alert_eligible(hack: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         amount_usd = 0.0
 
-    # Undisclosed loss (<= 0): keep only because chain & vector already passed above
+    # Known loss only. Undisclosed or zero is not "over $100k".
     if amount_usd <= 0:
-        return True
-
-    return amount_usd >= CONTAGION_MIN_LOSS_USD
+        return False
+    return amount_usd > CONTAGION_MIN_LOSS_USD
 
 
 def _normalize_timestamp(raw_ts: Any) -> int | None:
@@ -165,6 +164,39 @@ def fetch_recent_hacks(state: dict[str, Any], now: int | None = None) -> tuple[l
     recent_hacks.sort(key=lambda x: x["date"], reverse=True)
     new_hacks.sort(key=lambda x: x["date"], reverse=True)
     return new_hacks, recent_hacks
+
+
+def _norm_name(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def annotate_fork_context(
+    hacks: list[dict[str, Any]],
+    protocols: list[dict[str, Any]] | None,
+) -> None:
+    """Attach DeFiLlama forkedFrom onto each hack. Always sets fork_context."""
+    by_name: dict[str, dict[str, Any]] = {}
+    for proto in protocols or []:
+        if not isinstance(proto, dict):
+            continue
+        for key in ("name", "slug"):
+            norm = _norm_name(proto.get(key))
+            if norm and norm not in by_name:
+                by_name[norm] = proto
+
+    for hack in hacks:
+        proto = by_name.get(_norm_name(hack.get("name")))
+        forks: list[str] = []
+        if proto:
+            raw = proto.get("forkedFrom")
+            if raw is None:
+                raw = proto.get("forked_from") or []
+            if isinstance(raw, str):
+                forks = [raw] if raw.strip() else []
+            elif isinstance(raw, list):
+                forks = [str(item).strip() for item in raw if str(item).strip()]
+        hack["forked_from"] = forks
+        hack["fork_context"] = ", ".join(forks) if forks else "none listed"
 
 
 def format_hacks_context(recent_hacks: list[dict[str, Any]], limit: int = 8) -> str:
